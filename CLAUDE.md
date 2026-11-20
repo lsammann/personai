@@ -11,6 +11,13 @@ written and signed off. Phase 3 is complete: gate steps 1-4 were done
 2026-11-17, and step 2 failed on action accuracy and proceeded under
 amendment A6. Phase 2 is complete (gate passed 2026-09-14).
 
+**`docs/LONGTERM_PLAN.md` is the direction beyond v1** - moving the system
+onto Azure (Functions, Service Bus, Container Apps, Foundry, Static Web Apps)
+in support of a move into integration architecture. It authorises nothing to
+be built; each stage gets its own plan. Decisions it rests on are ADRs in
+`docs/adr/`. Its one effect on v1: Phase 4 separates finding work from
+processing one message (ADR-0005), and Phases 5-6 are superseded.
+
 **`docs/PHASE3_PLAN.md` is now the record of how the writer was built.** Read
 its **amendment log** (A1-A6), both decisions tables, and **Gate results**.
 Gate results holds the large dry run's reviewed figures, the one label
@@ -87,6 +94,20 @@ worth nothing here.
   rather than retyped. `undo_run.py` must sweep both.
 - **Don't build anything from Future Enhancements.** If it gets tempting,
   write it down there and move on.
+
+### Azure (binding from stage S0 of `docs/LONGTERM_PLAN.md` onward)
+
+- **Bicep creates; extensions and the portal only inspect.** No Azure
+  resource is created or reconfigured by clicking, in the portal or the VS
+  Code extensions. The single exception is authoring a Logic App workflow
+  *definition* in the designer in `dev`, exported to the repo (ADR-0013).
+- **No connection strings, keys or SAS tokens.** Managed identity and scoped
+  role assignments between Azure resources; local auth disabled on every
+  resource that allows it; `DefaultAzureCredential` in code. External
+  secrets live only in Key Vault (ADR-0008).
+- **`what-if` before every deployment.** Infrastructure gets a dry run too.
+- **C# Functions are isolated worker, .NET 10.** The in-process model is out
+  of support; never copy a sample that uses `[FunctionName]` (ADR-0014).
 
 ## Conventions
 

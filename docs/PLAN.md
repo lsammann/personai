@@ -510,6 +510,10 @@ is a plan, not a safety net.
 
 ## Phase 5 — Webapp
 
+> **Superseded 2026-11-20 by `docs/LONGTERM_PLAN.md` stage S5 (React on Static Web Apps)**,
+> per `docs/adr/0005-v1-phases-superseded.md`. Kept as the record of the
+> original intent; not to be built as written.
+
 **Goal:** control and observability without a terminal.
 
 **Build:**
@@ -534,6 +538,10 @@ maintaining it through every change in Phases 3 and 4.
 ---
 
 ## Phase 6 — Ship it
+
+> **Superseded 2026-11-20 by `docs/LONGTERM_PLAN.md` stage S2 (Container Apps, deployed from Bicep)**,
+> per `docs/adr/0005-v1-phases-superseded.md`. Kept as the record of the
+> original intent; not to be built as written.
 
 - Login service (`systemd --user` on this machine) starting the server idle
 - `README.md`: setup from scratch, OAuth steps, the consent-screen
