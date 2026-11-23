@@ -9,14 +9,14 @@ place the build knowingly departs from `docs/PLAN.md` → Phase 4 and from
 `DESIGN.md`.
 
 How to read the rest: the numbered sections are the plan as agreed in the
-planning session of 2026-11-21. Each step gets a more detailed
+planning session of 2026-11-21, revised at plan review and after an external
+review, both on 2026-11-23. Each step gets a more detailed
 `Step N implementation` section, written just before it is built, near the
 end. Where the two disagree, the step section is newer.
 
-> **Status: DRAFT, awaiting sign-off.** Planned 2026-11-21. The review points
-> were settled on 2026-11-23 (see [Decisions taken (plan review,
-> 2026-11-23)](#decisions-taken-plan-review-2026-11-23)). Nothing in this
-> phase is built until the human signs it off.
+> **Status: SIGNED OFF 2026-11-23.** Planned 2026-11-21. Plan review and the
+> external review's thirteen findings were settled on 2026-11-23 (see the
+> decisions tables). Building starts at step 1.
 
 ---
 
@@ -27,21 +27,32 @@ Phase 4 on a full dry-run backfill inspected via aggregates, then a full live
 backfill. Decided by the human on 2026-11-21: the classifier has already been
 through the Phase 2 eval, the Phase 3 review of 300 and a live run that was
 undone, so a ~18-hour dry pass over ~20,000 messages would mostly repeat
-that. Replaced by three live batches of 50, checked by hand, with a stop rule.
-One of the three is drawn from older mail, which no instrument has examined.
-After that, the backfill runs uncapped. See [Gate](#gate).
+that. Replaced by:
+- three live batches of 50, checked by hand, one of them split across older
+  mail;
+- then the uncapped backfill, one run per night.
+
+See [Gate](#gate).
 
 What this costs, recorded so later readers know: no aggregate view of the
-whole backlog exists before anything is written. What covers that instead:
-- undo, which works per window and was rehearsed on real mail;
-- the stop rule on every batch;
-- the older-mail batch, the one place the backlog differs from what was
+whole backlog exists before anything is written. What covers that instead,
+strengthened after the external review (E1, E2):
+- **A tripwire between nights.** After each night, 30 randomly sampled
+  archived messages are reviewed, plus every archived message in a thread the
+  human has replied to. Any costly error stops the backfill before the next
+  night. This is an alarm, not a measure of quality: 30 clean messages still
+  allow a costly rate of up to about 11% (Wilson, 95%).
+- **Undo shown to work at night scale.** Undo is paced and reads labels only
+  (§10). After night 1, a plan-only undo over the whole night has to complete
+  before night 2 runs.
+- **The stop rule on every batch and every night.**
+- **The older-mail batch**, the one place the backlog differs from anything
   measured.
 
 **A2 — The poll loop leaves `agent.py`.** `docs/PLAN.md` puts it in
 `app/agent.py`. ADR-0005 requires a seam between *finding work* and
 *processing one message*. So `agent.py` keeps only the processing, and the
-loops that find and drive work move to a new `app/runner.py` (§4).
+code that finds and drives work goes in a new `app/runner.py` (§4).
 
 **A3 — Per-message `messages.modify`, not `batchModify` bucketing.**
 `docs/PLAN.md` and `DESIGN.md` → Backfill bucket the backfill's writes by
@@ -55,7 +66,7 @@ category and flush them with `batchModify`. Rejected for six reasons:
 - What it would save is about 0.2 s of a ~3 s message. Quota is not a
   constraint at one message every 3 s.
 
-`DESIGN.md` → Backfill is amended when step 6 lands.
+`DESIGN.md` → Backfill is amended when step 7 lands.
 
 **A4 — No `process_one` wrapper and no `RunContext`.** ADR-0005 asks for
 "`process_one(message_id)` or similar". The "or similar" is
@@ -104,18 +115,35 @@ true once the log recorded every prediction. A correction can be rebuilt later
 from the log and the message's current labels. So the correction record is a
 convenience recorded at the moment of re-filing, not the only copy of the
 data. Corrections also cannot measure accuracy: they cover only the messages
-the model was unsure of. `DESIGN.md` is amended when step 7 lands.
+the model was unsure of. `DESIGN.md` is amended when step 8 lands.
 
-**A7 — Two kinds of failure, only one of which counts toward dead-lettering.**
+**A7 — Two kinds of failure, and only one counts toward dead-lettering.**
 `DESIGN.md` → Error handling counts every failure toward `Agent/Error`. Agreed
-2026-11-21: only failures caused by the message itself count. Infrastructure
-failures (Ollama down, the network down, Gmail's servers failing) end the run,
-or the poll cycle, and never count. Otherwise one Ollama outage across three
-poll cycles would dead-letter every queued message. See §2.
+2026-11-21, and tightened after the external review (E5).
 
-**A8 — Transport errors are retried in `_execute`.** `docs/BACKLOG.md` →
-Transport errors records that a socket error currently halts a run. The poller
-cannot work that way. See §1.
+Only failures **on an explicit list** count as the message's fault. Everything
+else is infrastructure, which ends the run (or, for the poller, the cycle) and
+never counts. Otherwise one outage across three poll cycles would dead-letter
+every queued message.
+
+A **breaker** stops the process after five message-fault failures in a row.
+That many in a row means something systematic is wrong, such as a stale label
+id, and it is not the messages' fault.
+
+The fault class is a **field on the log row**, not parsed out of the error
+text. See §2.
+
+**A8 — Transport and auth errors are handled in `gmail_client`.**
+`docs/BACKLOG.md` → Transport errors records that a socket error currently
+halts a run. The poller cannot work that way. The external review (E4) found
+two more holes:
+- A network failure during the hourly token refresh raises
+  `google.auth.exceptions.TransportError`. That is not an `OSError`, so it
+  needs its own entry.
+- A refresh token that expires mid-run raises `RefreshError`, not
+  `NotAuthenticated`.
+
+See §1.
 
 **A9 — The poller does not narrow to `in:inbox`.** `DESIGN.md` → Scope of
 processing gives the poller `in:inbox`. Decided by the human at plan review,
@@ -136,12 +164,27 @@ failure.** Phase 3 (step 7 Q2) lets every unexpected exception halt the run.
 For an unattended poller, one message whose body breaks the extractor would
 then halt every cycle, forever. That is the poison-message case `DESIGN.md` →
 Error handling names ("pathological encoding"). Decided at plan review,
-2026-11-23: exceptions raised while decoding or extracting one message's
+2026-11-23: exceptions raised while parsing or extracting one message's
 content become an `extract:` failure row, with the traceback in `note`, and
-count toward dead-lettering. The message lands in `Agent/Error`, which is
-where `DESIGN.md` wants a bug to surface. The catch covers that step only.
-`except Exception` around the whole of `classify_and_label` stays rejected,
-for the reason Phase 3 gave.
+count toward dead-lettering.
+
+The catch wraps only **pure** calls (E6). So `fetch` splits into the network
+call and a pure parse, and the prompt is built before the Ollama call rather
+than inside it (§1, §3). `except Exception` around the whole of
+`classify_and_label` stays rejected, for the reason Phase 3 gave.
+
+**A11 — Undo is changed for Phase 4** (E2, E3). Three changes:
+- It reads labels only, paced.
+- It skips correction rows.
+- It prints windows longer than 24 h in pieces.
+
+`undo.py`'s docstring predicted that reconciliation would break its
+"`INBOX`-only removes" check. This is the planned response. See §10.
+
+**A12 — `review_run.py` reads Phase 4 runs** (E8). It reviews the newest row
+per message that classified it, can filter to archived messages, can draw a
+sample of a set size, and can add every archived message in a thread the human
+has replied to. See §11.
 
 ---
 
@@ -158,7 +201,10 @@ accuracy and proceeded under A6 of that plan. What it hands over:
   - `MODIFY_LABELS_CALLERS` and `CLASSIFY_AND_LABEL_CALLERS` list who may
     write.
 - **Undo:** log-driven, windowed (`undo.MAX_WINDOW` = 24 h), rehearsed, and
-  run once against a live run with a clean `--verify`.
+  run once against a live run of 12 with a clean `--verify`. **Never run at
+  scale**, and unpaced.
+- **The review tool:** `scripts/review_run.py`. Reads one row per message per
+  run.
 - **The run-level helpers:** `queue_query`, `check_limit`, `preflight` and
   `RunTally`, and their caller `scripts/run_pass.py`. Live runs there are
   capped at `LIVE_LIMIT_CAP` = 25.
@@ -169,12 +215,14 @@ accuracy and proceeded under A6 of that plan. What it hands over:
   - `logbook.Source` `"correction"`;
   - `logbook.RunKind` `"poll"` and `"backfill"`.
 - **Measured pacing:** 2.9 s a message end to end (Phase 3 gate step 2), 3.9 s
-  on step 3. 2.6 s is inference alone.
+  on step 3. 2.6 s is inference alone. Unpaced `messages.get` sweeps were
+  measured dying at the 150th-175th call; a 0.5 s pace was measured to work
+  (`docs/BACKLOG.md` → Gmail API quota).
 
 **The backlog.** 18,668 messages on 2026-09-08 (`docs/BACKLOG.md`), growing
 by about 18 a day, so roughly 20,000 now. Re-measured in step 1. At about 3 s
 a message, one pass is **16-22 hours**. That is short enough that strategy A,
-process everything, is the right one (see Decisions).
+process everything, is the right one.
 
 **What follows from A6 of Phase 3.** About 19% of mail goes to Needs Review.
 Across the backlog that is about 3,800 messages kept in the inbox, plus the
@@ -193,18 +241,17 @@ decision. It gates nothing.
 | Backfill strategy | **A: process everything**, newest first. Stopping early *is* strategy B, with no extra code. `--query` narrows by date if wanted | **C** (bulk-archive under a marker label): its free first pass does nothing while the allowlist is empty, `Agent/Bulk-Archived` would be a fourth mailbox state, and it leaves mail uncategorised that ADR-0004 says the cloud never revisits. **B** as a strategy: leaves a third or more of the inbox unprocessed for good |
 | Writes | One `messages.modify` per message (A3) | `batchModify` bucketing |
 | The seam | `agent.classify_and_label`, as is (A4) | A `process_one` wrapper; a `RunContext` class |
-| Finding work | `app/runner.py`: drive a list of ids, count failures, dead-letter at the limit, the poll loop (A2) | The poll loop in `agent.py`; separate `app/backfill.py` and `app/poller.py` modules (two modules for one loop) |
+| Finding work | `app/runner.py`: drive a list of ids, count failures, dead-letter at the limit, the poll loop (A2) | The poll loop in `agent.py`; separate `app/backfill.py` and `app/poller.py` modules |
 | Resumability | Gmail labels are the cursor. A backfill lists every id up front; an interrupted run is resumed by running it again | Following `pageToken` while labelling: the result set changes underneath it, so pages can skip messages. A cursor or progress file: duplicates state Gmail already holds |
 | Progress | Per-message lines as in `run_pass.py`, plus every 50 messages `n/total`, rate and ETA | A progress file or UI (Phase 5 is superseded) |
-| Dead-letter: counting | Pure functions in `runner.py` over the log. Only failures caused by the message count (A7). Dry-run and live failures are counted separately | Counting every failure (`DESIGN.md`'s original); a broker-style count of every attempt |
+| Dead-letter: counting | Pure functions in `runner.py` over the log, on the `fault` field (A7). Dry-run and live failures counted separately | Counting every failure (`DESIGN.md`'s original) |
 | Dead-letter: applying | `agent.dead_letter()`, reusable: `Agent/Error` alone, `INBOX` kept, one atomic modify, a `"dead_letter"` log row | Applying it inline in the loop, where a DLQ handler could not reuse it |
 | Concurrency | `fcntl.flock` on `data/agent.lock`, taken by every process that writes (A5) | A PID file (stale after a crash). The terminal-state check alone (two processes can both fetch a message before either writes). One process with modes (nothing stops a second one) |
 | Reconciliation | At the start of each poll cycle only (A6). Removes `Needs Review` only; `INBOX` stays the human's | During the backfill too; archiving re-filed mail automatically |
-| Correction record | Structured fields: `original_category`, `original_confidence`, `original_run_id` | The original prediction in `note` text. These are the rows a future similarity search would draw on, so they must be queryable |
+| Correction record | Structured fields: `original_category`, `original_confidence`, `original_run_id` | The original prediction in `note` text |
 | Poll CLI | `scripts/poll.py [--live]`, foreground. Ctrl-C or SIGTERM stops it after the current message | Daemonising; systemd (Phase 6 is superseded); webapp routes (Phase 5 is superseded) |
-| Transport errors | Retried in `_execute` like an `HttpError`, then raised as `GmailApiError(status=None)` (A8) | Leaving them to halt the run |
 | Caps | `run_pass.py` keeps `LIVE_LIMIT_CAP` = 25; the backfill and the poller do not use it. `undo.MAX_WINDOW` stays 24 h | Removing the cap from `run_pass.py`; widening undo's window |
-| Gate | Three live batches of 50, one from older mail; then uncapped; then the poller for a day; then a re-file (A1) | `PLAN.md`'s full dry-run backfill; a spot review of old mail (declined by the human, 2026-11-21) |
+| Gate | Live batches, then uncapped nights, then the poller for a day, then a re-file (A1) | `PLAN.md`'s full dry-run backfill; a spot review of old mail before writing (declined by the human, 2026-11-21) |
 | Needs Review on old mail | Decided later by the human, in practice. Reported by received year, not gated | An age rule now |
 | Dependencies | `httplib2` declared, used directly (§1). Nothing new installed | — |
 
@@ -214,26 +261,57 @@ decision. It gates nothing.
 |---|---|---|
 | R1 | A bug reading one message's content | An `extract:` failure row that counts toward dead-lettering (A10) |
 | R2 | The poller's query | No `in:inbox`: the same query as the backfill (A9) |
-| R3 | `POLL_BATCH` and the failure mark | `POLL_BATCH` = 50; a night with more than 0.5% failures stops the backfill. Judgement, not measurement: the log's 524 Phase 3 rows (512 dry, 12 live) hold no failure |
+| R3 | `POLL_BATCH` and the failure mark | `POLL_BATCH` = 50; a night with more than 0.5% message-fault failures stops the backfill. Judgement, not measurement: the log's 524 Phase 3 rows (512 dry, 12 live) hold no failure |
 | — | Reconciliation | Kept (A6), for the Needs Review to-do list; removing the label by hand rejected |
+
+### Decisions taken (external review, 2026-11-23)
+
+An independent review against the code found no hard-rule breaches and
+thirteen findings. The human accepted all thirteen on 2026-11-23. Each was
+checked against the code before it was accepted.
+
+| # | Finding | Choice |
+|---|---|---|
+| E1 | The uncapped backfill had no guard against a costly error | After each night: review **30** randomly sampled archived messages, plus every archived message in a thread the human has replied to. Any costly error stops the backfill before the next night (A1, §11, Gate) |
+| E2 | Undo never run at scale; unpaced; windows over 24 h | Undo paced at 0.5 s and planned from `labels_of`. A plan-only undo over night 1's whole window before night 2. Windows printed in ≤24 h pieces (§10) |
+| E3 | The plan's claim about undo and corrections was wrong | A correction row records its real change. Undo **skips** correction rows. Three window tests (§3, §10) |
+| E4 | The poller dies on errors outside `drain`; the transport list is incomplete; `RefreshError` is unmapped | Retry `TransportError` and `http.client.HTTPException` too. `RefreshError` becomes `NotAuthenticated`. Infrastructure errors at any stage of a cycle end the cycle (§1, §4) |
+| E5 | "Any 4xx counts" is too broad; no breaker | An explicit list of counted failures; 429 is infrastructure; a breaker after 5 in a row; a `fault` field (A7, §2) |
+| E6 | The `extract` catch needs pure calls to wrap | `fetch` = `fetch_raw` + pure `parse_message`. The prompt is built before the Ollama call (§1, §3) |
+| E7 | No received date on the log | `received` on `Record`. `thread_id` added beside it, for E1's replied-thread check (§8) |
+| E8 | `review_run.py` cannot read Phase 4 runs | Reviews the newest classifying row per message; filters to archived; samples; adds replied threads (§11) |
+| E9 | Dead-letter counts never reset | Count only failures after the message's most recent `dead_letter` row. Requeue procedure stated (§4) |
+| E10 | Gate wording | Step 5: "no new `Agent/Error` members". The 0.5% mark counts message-fault failures only. Batch 3 split 25/25 (Gate) |
+| E11 | The lock file could wipe its holder text | `os.open(O_RDWR \| O_CREAT)`, truncate only once the lock is held (§5) |
+| E12 | "`runner.py` is deleted whole in S1" contradicted the plan | `drain` survives, for local re-classification campaigns. Printing moves to `app/runprint.py` (§4, Azure table) |
+| E13 | Four details unspecified | Ctrl-C in `backfill.py`; `dead_letter` when `labels_of` fails; a hand-removed `Needs Review`; a double-filed report at the gate (§3, §4, §6, Gate) |
 
 ---
 
-## 1. `app/gmail_client.py`: transport errors, and labels without a body
+## 1. `app/gmail_client.py`: errors, parsing, and labels without a body
 
-**Transport retry (A8).** `_execute` catches two more kinds of error beside
-`HttpError`:
+**Transport retry (A8, E4).** `_execute` retries these exceptions, as well as
+`HttpError`, with the same backoff:
 - `OSError`, which covers socket timeouts, connection resets and DNS
   failures;
-- `httplib2.HttpLib2Error`.
+- `httplib2.HttpLib2Error`;
+- `http.client.HTTPException`;
+- `google.auth.exceptions.TransportError`, raised by a network failure during
+  the access-token refresh. It inherits from `Exception`, not `OSError`, which
+  was checked against the installed `google-auth`.
 
-They get the same backoff. What survives is raised as `GmailApiError(...,
-status=None)`.
+What survives is raised as `GmailApiError(..., status=None)`.
+
+**Auth (E4).** A `google.auth.exceptions.RefreshError` raised during a
+request is re-raised as `NotAuthenticated`, so an expired token exits with a
+re-consent message rather than a traceback. Until now only `service()` raised
+`NotAuthenticated`.
 
 **Why declare `httplib2`.** It is already installed, as the transport
 `google-api-python-client` uses. Catching its exceptions makes it a direct
 dependency, and the standard library cannot stand in for it, because it is
-not our choice of transport. Today the project uses it without declaring it.
+not our choice of transport. `google-auth` is already a dependency, through
+`google-auth-oauthlib`, and `auth.py` already imports from it.
 
 **Retrying a modify is safe.** A modify that landed and is then retried after
 a reset adds labels that are already present and removes ones already absent.
@@ -241,15 +319,15 @@ Gmail treats that as a no-op and returns the same `labels_after`. So the
 retry needs no special case, and Phase 3's ambiguous-modify note (step 7 Q6)
 now applies only when every retry fails.
 
+**`fetch` splits (E6).** `fetch(svc, id)` stays, for existing callers, as
+`parse_message(fetch_raw(svc, id))`. `parse_message(response: dict) ->
+Message` is pure: the MIME walk, decoding and headers. The agent calls the two
+separately, so a network failure can never be caught as a parse failure.
+
 **`labels_of(svc, message_id) -> tuple[str, ...]`.** Uses `messages.get` with
 `format="minimal"`: the label ids, no body. It is the same allowlisted call
-chain, so the guard does not change. Used by `dead_letter` and reconciliation,
-which need a message's labels but not its content. That matters for
-dead-lettering, because the message may be one whose content is the problem.
-
-**The HTTP status is put into the error text.** `agent._error` formats a
-`GmailApiError` as `fetch: GmailApiError(404): …`, or `(None)` for transport
-errors, so the log row says which failures were the message's (§2).
+chain, so the guard does not change. Used by `dead_letter`, reconciliation and
+undo, which need a message's labels but not its content.
 
 **Becomes in Azure:** unchanged while Python owns Gmail I/O (LONGTERM §7.5,
 ADR-0007 pending). Under the other shape it is ported to C# along with the
@@ -257,28 +335,46 @@ guard.
 
 ## 2. Failure: the message's fault, or the infrastructure's (A7)
 
-A failure row is still written for the message in hand in every case below,
-so the log stays complete. What differs is what happens next.
+Every failure still writes a failure row for the message in hand, so the log
+stays complete. The row's new `fault` field (§8) says whose fault it was, and
+that decides what happens next.
 
-| Failure | Whose | After the row |
-|---|---|---|
-| `classify: NoCategoryLetter` | the message | counts toward dead-lettering; the run continues |
-| `fetch` / `modify`: `GmailApiError` with a 4xx status | the message | counts; the run continues |
-| `extract`: an exception while decoding or extracting the body (A10) | the message | counts; the run continues; traceback in `note` |
-| `classify: OllamaError` after its five tries | infrastructure | **raises `agent.Unavailable`**; never counts |
-| `GmailApiError` with status `None` or 5xx after retries | infrastructure | raises `agent.Unavailable`; never counts |
-| `Forbidden`, `NotAuthenticated` | the account | propagates as today; the process exits |
-| anything else | a bug outside extraction | propagates as today; the process exits |
+**Counted as the message's fault (`fault="message"`). This list is the whole
+rule:**
 
-**Where `extract` is caught.** Body decoding happens in `gmail_client.fetch`
-(the MIME walk), and body extraction in `classifier.classify` (through
-`message_body`). Before any code is written, the step 4 section names the
-exact call that is wrapped and the exception types caught. The rule is that
-the wrapped region contains only work on one message's content, so a bug in
-routing, the decision or the write still halts the run.
+| Failure | Stage |
+|---|---|
+| `NoCategoryLetter` | `classify` |
+| An exception from `parse_message` or from building the prompt (A10) | `extract`, traceback in `note` |
+| `GmailApiError` with status 400 or 404 | `fetch` |
 
-A 404 needs no special rule. A deleted message drops out of the query, so it
-is never retried and never reaches the limit.
+**Everything else from Gmail or Ollama is infrastructure
+(`fault="infrastructure"`).** The row is written, then `agent.Unavailable` is
+raised:
+- `OllamaError` after its five tries;
+- `GmailApiError` with status `None`, 429 or 5xx after retries;
+- any `GmailApiError` on `modify`. A modify that fails after retries is about
+  the request, not the message's content: a stale label id, say.
+
+**Not caught at all:**
+- `Forbidden` and `NotAuthenticated` (the account): propagate, and the
+  process exits.
+- Anything else (a bug outside the pure content calls): propagates, and the
+  process exits.
+
+A 404 on fetch counts but never accumulates: a deleted message drops out of
+the query, so it is never retried.
+
+**The breaker.** `drain` counts message-fault failures in a row. At
+`BREAKER` = 5 it raises `runner.Systematic`, and the process stops: the
+backfill run, or the poller. It does not just end the cycle, because five in a
+row is not transient. Retrying every minute would dead-letter those five after
+three cycles.
+
+The cost, accepted: each restart that hits the same unfixed cause adds one
+count to the same five messages, so three unfixed restarts in a row would
+dead-letter them. `Agent/Error` keeps `INBOX`, and requeuing is one label
+removal (§4).
 
 **A change to Phase 3 behaviour, stated plainly.** Today an `OllamaError`
 after retries becomes a failure row and the run moves on, spending 30 s on
@@ -299,7 +395,8 @@ broker's `MaxDeliveryCount` counts *every* delivery, including infrastructure
 failures, which this design deliberately does not. That difference is the
 comparison ADR-0005 says is worth being able to explain. In Azure an outage
 long enough to exhaust deliveries puts messages on the DLQ, and requeuing
-them is a DLQ resubmit.
+them is a DLQ resubmit. The breaker has no direct equivalent there; the
+nearest is alerting on DLQ depth.
 
 ## 3. `app/agent.py`: the seam, and two more writers
 
@@ -320,15 +417,34 @@ modify. The second call returns `None`. ADR-0002 makes this test required once
 a broker can deliver a message twice, and it is the test that shows the seam
 works.
 
+**Its order changes for E6.** These steps happen in place of today's single
+`fetch` and single `classify`:
+1. `fetch_raw` — network.
+2. `parse_message` — pure, inside the `extract` catch.
+3. The terminal-state check.
+4. Routing.
+5. For the model route only:
+   - `classifier.build_user_message` — pure, inside the `extract` catch;
+   - then the Ollama call, which takes the built message.
+
+`classifier.classify` gains (or is split into) a form that takes the built
+prompt. Its pure and I/O halves stay separate, as `CLAUDE.md` asks. Exact
+signatures go in the step 4 section. The row gains `received` and `thread_id`
+from the parsed message.
+
 ```python
 def dead_letter(svc, message_id: str, reason: str, *, ids_by_name, run_id,
                 run_kind, dry_run) -> Record | None
 ```
 - `labels_of`, then the terminal-state check, returning `None` if the message
   is terminal.
-- Then one modify adding `Agent/Error` alone, from
-  `decision.decide_dead_letter()` through `effective_change`. `INBOX` is kept.
-- Then a row: `source="dead_letter"`, `reason` in `note`, `prior_labels`,
+- **If `labels_of` fails (E13):**
+  - infrastructure: `Unavailable`;
+  - a 404 (the message is gone): no write and no row, and the fact is
+    printed.
+- One modify adding `Agent/Error` alone, from `decision.decide_dead_letter()`
+  through `effective_change`. `INBOX` is kept.
+- A row: `source="dead_letter"`, `reason` in `note`, `prior_labels`,
   `labels_after`.
 - On a dry run, the row is written and no modify is made.
 - **Becomes in Azure:** the body of the DLQ handler (LONGTERM §2), called
@@ -346,35 +462,35 @@ def reconcile_needs_review(svc, *, ids_by_name, history: Callable[[], list[Recor
    the normal case each minute.
 3. Otherwise read the log once, through `history`. For each hit:
    - `labels_of`.
-   - If exactly one category label is present, make one modify removing
-     `Agent/Needs Review` and nothing else. `Processed` stays, and `INBOX`
-     stays as the human left it.
-   - Write a row: `source="correction"`, `category` = the human's choice,
-     `original_*` from the newest applied model row for that message.
-   - If no original row exists, the row is still written, with the
-     `original_*` fields `None` and a note.
-   - Two or more category labels is ambiguous: no write and no row, and a
-     printed warning.
-- **Becomes in Azure:** S5's re-file button writes the correction directly.
-  This sweep survives as a timer Function, to catch re-files made in Gmail
-  itself.
+   - **If exactly one category label is present:**
+     - One modify removing `Agent/Needs Review` and nothing else. `Processed`
+       stays, and `INBOX` stays as the human left it.
+     - A row (E3): `source="correction"`,
+       `action.remove=("Agent/Needs Review",)`, `prior_labels` from
+       `labels_of`, `labels_after` from the modify. `category` is the human's
+       choice; the `original_*` fields come from the newest applied model row
+       for that message. If no original row exists, the row is still written,
+       with `original_*` `None` and a note.
+   - **If two or more category labels are present:** ambiguous. No write, no
+     row, and a printed warning.
 
-**Known interaction, tested rather than changed.** Undo over a window that
-contains a correction re-adds `Needs Review` and removes `Agent/` labels
-gained since the agent first touched the message, which includes the human's
-re-file label. That is a full revert, which is what undo is for. A test
-records it.
+**Known gap (E13).** A re-file where the human removes `Needs Review` by hand
+leaves nothing for the query to find, so no correction row is written. Nothing
+is lost: A6 records that corrections can be rebuilt from the log and labels.
+
+**Becomes in Azure:** S5's re-file button writes the correction directly. This
+sweep survives as a timer Function, to catch re-files made in Gmail itself.
 
 ## 4. `app/runner.py`: finding and driving work
 
-Everything here is what Service Bus replaces. That is the reason it is one
-module: in S1 the whole file is deleted, and nothing in `agent.py` changes.
-
 ```python
+class Systematic(Exception): ...   # the breaker tripped (§2)
+
 # pure: no I/O
-def counts_toward_dead_letter(record: Record) -> bool
+def counts_toward_dead_letter(record: Record) -> bool     # fault == "message"
 def failure_counts(records: Iterable[Record], *, dry_run: bool) -> Counter[str]
-    # rows whose dry_run matches and run_kind != "eval"
+    # per message: rows whose dry_run matches and run_kind != "eval", counting
+    # only failures AFTER the message's most recent dead_letter row (E9)
 
 # drives ids through the agent; the backfill and every poll cycle use it
 def drain(svc, ids: Sequence[str], *, cfg, ids_by_name, allowlist, run_id,
@@ -382,33 +498,60 @@ def drain(svc, ids: Sequence[str], *, cfg, ids_by_name, allowlist, run_id,
           out: Callable[[str], None]) -> RunTally
     # for each id, until stop is set:
     #   row = classify_and_label(...)
-    #   if the row counts: counts[id] += 1
+    #   if the row counts: counts[id] += 1, the breaker streak += 1,
     #       and at cfg.max_failures_before_error, dead_letter(...)
-    # Unavailable propagates to the caller
+    #   any other row resets the streak
+    # Unavailable and Systematic propagate to the caller
 
 def poll(svc, *, cfg, ids_by_name, allowlist, run_id, dry_run,
          stop: threading.Event, out) -> None
-    # each cycle: reconcile_needs_review
+    # each cycle: [preflight, only after an infrastructure-ended cycle]
+    #   -> reconcile_needs_review
     #   -> search_ids(queue_query(), limit=POLL_BATCH)   # same query as the backfill (A9)
     #   -> drain -> stop.wait(cfg.poll_interval_seconds)
-    # Unavailable ends the cycle; the next cycle runs agent.preflight first
+
+def double_filed(svc, ids_by_name) -> list[str]
+    # read-only: processed messages carrying two or more category labels
 ```
 
+- **Infrastructure errors at any stage of a cycle end the cycle, not the
+  process (E4).** That covers `Unavailable` from `drain`, `OllamaError` from
+  `preflight`, and a `GmailApiError` from `reconcile_needs_review` or
+  `search_ids`. The cycle is reported, the loop waits the interval, and the
+  next cycle runs `preflight` first.
+- **What exits the process:** `Systematic`, `Forbidden`, `NotAuthenticated`,
+  a bug, or a requested stop.
 - **Counts are read from the log once at start** and kept in memory. A
   poller's counts persist across its cycles.
 - **`stop` is checked between messages**, never inside one. A message always
   runs to completion.
-- **The per-message lines and the run summary** move from `run_pass.py`
-  (`_describe`, `_summarise`) into `runner.py`, so all three CLIs print
-  identically. `RunTally` gains `dead_lettered`.
-- **`POLL_BATCH` = 50**, so one cycle cannot become an unbounded run while
-  the backfill is unfinished.
+- **`POLL_BATCH` = 50**, so one cycle cannot become an unbounded run while the
+  backlog is unfinished.
+- **Requeuing a dead-lettered message (E9):** fix the cause, then remove
+  `Agent/Error` from the message in Gmail. It re-enters the queue with a fresh
+  count of zero, because counting starts after its `dead_letter` row.
+- **`double_filed` (E13)** finds the one correction reconciliation cannot see:
+  the human relabelling a message the model was *confident* about. Its
+  query is `label:"Agent/Processed"` plus one term for each of the 15 pairs of
+  category labels, built with `label_term`. Report-only, at the gate. Turning
+  these into correction rows is a Future Enhancement. A message the human
+  only moved back to the inbox, without relabelling it, is invisible even to
+  this.
 
-**Becomes in Azure:**
-- `drain` becomes the queue trigger: one delivery, one call.
-- `failure_counts` becomes `MaxDeliveryCount`.
-- `poll` becomes the Pub/Sub webhook plus the `history.list` cursor.
-- `POLL_BATCH` becomes nothing, since the queue is the buffer.
+**`app/runprint.py` (E12).** The per-message lines and the run summary move
+out of `run_pass.py` (`_describe`, `_summarise`) into their own module. All
+three CLIs then print identically, and `run_pass.py` does not depend on
+`runner.py`. `RunTally` gains `dead_lettered`. The summary also gains Needs
+Review by received year, and the undo windows (§10).
+
+**Becomes in Azure (E12):**
+- `poll` becomes the Pub/Sub webhook plus the `history.list` cursor. Deleted
+  in S1.
+- `failure_counts` and the breaker become `MaxDeliveryCount`. They stop
+  applying to the cloud worker.
+- **`drain` survives.** It is how the laptop runs a whole-mailbox
+  re-classification as just another queue consumer (ADR-0004, LONGTERM §10).
+- `POLL_BATCH` goes away, since the queue is the buffer.
 
 ## 5. `app/runlock.py` (A5)
 
@@ -417,18 +560,24 @@ class Busy(Exception): ...
 
 @contextmanager
 def exclusive(holder: str) -> Iterator[None]
-    # fcntl.flock(LOCK_EX | LOCK_NB) on data/agent.lock;
-    # writes holder and pid into the file once held, for Busy's message
 ```
 
+- **How it works:**
+  - Opens `data/agent.lock` with `os.open(O_RDWR | O_CREAT)`, never mode
+    `"w"`, so a process that loses the race cannot wipe the holder's text
+    (E11).
+  - Takes `fcntl.flock(LOCK_EX | LOCK_NB)`.
+  - Only once the lock is held, truncates the file and writes the holder and
+    pid.
+  - `Busy` reports what the file says.
 - **Who takes it:**
   - `scripts/backfill.py --live`;
   - `scripts/poll.py --live`;
   - `scripts/run_pass.py --live`;
   - `scripts/undo_run.py --apply`;
   - `scripts/rehearse_undo.py`.
-- **Dry runs don't take it.** They write nothing to Gmail. They still compete
-  for Ollama, but that is a slowdown, not a correctness problem.
+- **Dry runs and read-only tools don't take it.** They compete for Ollama or
+  quota, which is a slowdown, not a correctness problem.
 - **The kernel releases the lock when the process dies**, so a crash leaves no
   stale lock to clear by hand. `fcntl` is in the standard library on Linux.
   Not portable to Windows, which nothing here targets.
@@ -446,7 +595,7 @@ backfill.py [--live] [--limit N] [--query TERMS]
 
 - **Dry unless `--live`**, like `run_pass.py`. `--limit` is optional; without
   it, everything. `--query` narrows the queue, so
-  `--query "before:2024/01/01"` gives the older batch.
+  `--query "before:2024/01/01"` gives part of the older batch.
 - `run_kind="backfill"`, one `run_id` per invocation.
 - **Order of a run:**
   1. `require_scopes`.
@@ -460,14 +609,15 @@ backfill.py [--live] [--limit N] [--query TERMS]
      About 1,700 messages, roughly 1.5 hours. `--query in:inbox` leaves them
      out.
   7. `drain`.
-  8. Print the summary, the undo command for the run's window, and Needs
-     Review by received year.
+  8. Print the summary: Needs Review by received year, and the undo windows
+     (§10).
+- **Stop (E13):** SIGINT or SIGTERM sets the `threading.Event`, as in §7. The
+  current message finishes and the summary prints. `Unavailable` and
+  `Systematic` also end the run with the summary printed. Running it again
+  resumes.
 - Overnight runs are wrapped by the human in `systemd-inhibit --what=sleep`,
   so the laptop does not suspend partway through. That is an operating note,
   not code.
-- **One full run is about 17 hours, inside `undo.MAX_WINDOW`.** A run that
-  went past 24 hours would be undone in two windows. The window comes from
-  explicit `--since/--until`, so nothing breaks.
 
 ## 7. `scripts/poll.py`
 
@@ -483,26 +633,44 @@ poll.py [--live]
   - `preflight`, then `runner.poll`.
 - **Stop:** SIGINT or SIGTERM sets the `threading.Event`. The current message
   finishes and the summary prints.
-- **Exit codes:** 0 on a requested stop. Non-zero on an account error
-  (`NotAuthenticated`: re-consent, then restart) or a bug.
+- **Exit codes:** 0 on a requested stop. Non-zero on:
+  - `Systematic`;
+  - an account error (`NotAuthenticated`: re-consent, then restart);
+  - a bug.
 - `run_kind="poll"`, one `run_id` per invocation. Undo of a long poller run
-  goes a day at a time, using explicit windows.
+  uses the ≤24 h pieces (§10).
 
 ## 8. `app/logbook.py`: schema
 
 - `Source` gains `"dead_letter"`.
-- `Record` gains `original_category: Category | None`,
-  `original_confidence: float | None` and `original_run_id: str | None`.
-- New validators:
+- `Record` gains these fields. Every new field defaults to `None`, so old rows
+  stay valid.
+
+| Field | Type | Set when |
+|---|---|---|
+| `original_category`, `original_confidence`, `original_run_id` | `Category \| None`, `float \| None`, `str \| None` | correction rows only |
+| `fault` | `Literal["message", "infrastructure"] \| None` | failure rows only (A7, E5) |
+| `received` | `dt.datetime \| None` | from `Message.internal_date`, whenever parsing succeeded (E7) |
+| `thread_id` | `str \| None` | from `Message.thread_id`, whenever parsing succeeded. For the replied-thread review (E1); recorded now for the same reason as `received` |
+
+- **New validators:**
   - The `original_*` fields are allowed only when `source == "correction"`.
+  - `fault` is set if and only if `error` is set. Old failure rows, which have
+    `error` but no `fault`, are read tolerantly as uncounted. The log holds no
+    Phase 3 failure rows anyway.
   - A `dead_letter` row carries no `error`, and its action is at most
     `+Agent/Error`.
-- Old rows stay valid: every new field defaults to `None`.
+  - A `correction` row's action is at most `-Agent/Needs Review`.
+
+`received` and `thread_id` exist because a field added later is missing from
+every row written before it, which is the argument `logbook` already makes for
+`run_id`.
 
 ## 9. The write guard
 
 - `ALLOWED_API_CALLS`: unchanged. `labels_of` uses `messages.get`.
-- `MODIFY_LABELS_CALLERS`: unchanged. Only `agent.py` writes from `app/`.
+- `MODIFY_LABELS_CALLERS`: unchanged. Only `agent.py` writes from `app/`, and
+  undo's writes stay in `scripts/undo_run.py`.
 - **Rule 5 is generalised:** a map from each writer entry point to the files
   allowed to refer to it.
 
@@ -513,6 +681,68 @@ poll.py [--live]
 | `runner.drain`, `runner.poll` | `scripts/backfill.py`, `scripts/poll.py` |
 
 - Plus the lock test from §5.
+- `app/runprint.py` and `scripts/review_run.py` are read-only, and on no list.
+
+## 10. Undo at backfill scale (A11, E2, E3)
+
+**The problem.** Undo was rehearsed on 12 messages. It fetches every message
+with `format=full`, unpaced, then fetches each one again to verify. A night is
+about 12,000 messages. That is the sweep `docs/BACKLOG.md` measured dying at
+the 150th fetch. And `undo_run.py` catches `Exception` per message, so the
+rest would become slow failures rather than a halt.
+
+**Changes to `scripts/undo_run.py`:**
+- Plans and verifies from `gmail_client.labels_of`. Undo never needs a body.
+- Paced with `gmail_client.throttle(0.5)` on every read. That is the
+  measured-safe rate: about 100 minutes of reads per pass over a night.
+
+**Changes to `app/undo.py`:**
+- **`select` skips `source == "correction"` rows (E3).** Undo reverses the
+  agent's classifications, not the human's re-files. When the original row is
+  in the same window, `plan_message`'s "earliest against now" already gives a
+  full revert: it removes every `Agent/` label gained since the agent first
+  touched the message, the human's category included, and puts `INBOX` back
+  only if the agent removed it. A window holding only a correction does
+  nothing; a mistaken reconciliation is fixed by hand, by putting
+  `Needs Review` back. `UnexpectedRow` stays for any other row that removes an
+  `Agent/` label.
+- **`dead_letter` rows** add an `Agent/` label and remove nothing, so they fit
+  the existing shape unchanged. A test confirms undo strips `Agent/Error` and
+  leaves `INBOX` alone.
+- **`windows_for_run(records, run_id) -> list[tuple[str, str]]`** replaces
+  `window_for_run`'s single window for long runs. The run's applied span is
+  cut into consecutive pieces of at most `MAX_WINDOW`. The summary prints one
+  undo command per piece. A night of about 17 h is normally one piece.
+
+**Tests:**
+- A window with the original row plus the correction: a full revert, with no
+  `UnexpectedRow`.
+- A window with the correction alone: no change.
+- Gate step 6's shape: model row, then correction, then undo.
+- A dead-letter row.
+- A run longer than 24 h, giving two pieces that `parse_window` accepts.
+
+**At the gate:** after night 1, a plan-only `undo_run.py` (no `--apply`) over
+every piece of that night must complete with no fetch failures before night 2
+runs. It is read-only.
+
+## 11. `scripts/review_run.py` for Phase 4 runs (A12, E1, E8)
+
+- **`review.run_rows` keeps one row per message:** the newest row whose
+  source is `model`, `prefilter` or `reply` and that has no error. Failure,
+  `dead_letter` and `correction` rows are not classifications, so they are not
+  reviewed. Phase 3 runs have one row per message, so they read the same as
+  before.
+- **New `label` options:**
+  - `--archived`: only rows whose action removed `INBOX`.
+  - `--sample N`: the first N of the existing seeded shuffle, which is already
+    a random draw.
+  - `--replied`: adds every archived row whose `thread_id` is in a thread
+    containing sent mail. Those threads come from one read-only
+    `search_refs(svc, "in:sent")`, about 440 messages and a few calls. That is
+    where a wrongly archived human message is most likely.
+- The nightly review is
+  `review_run.py label --run <night> --archived --sample 30 --replied`.
 
 ---
 
@@ -524,60 +754,80 @@ poll.py [--live]
 | `agent.dead_letter` | DLQ handler | yes, or ported under ADR-0007 |
 | `agent.reconcile_needs_review` | S5 re-file action + a timer sweep | yes |
 | `agent.Unavailable` | abandon without complete | the idea; the class maps to it |
-| `runner.drain` | Service Bus queue trigger | **no** — deleted in S1 |
-| `runner.failure_counts` | `MaxDeliveryCount` | **no** |
-| `runner.poll` | Pub/Sub push → webhook → `history.list` | **no** |
-| `runlock` | peek-lock + `maxReplicas: 1` + label check | **no** |
-| `scripts/backfill.py` | nothing; the backlog is done locally (ADR-0004) | kept for re-classification campaigns (LONGTERM §10) |
+| `runner.drain` | the queue trigger in the cloud | **yes, locally** — for re-classification campaigns (LONGTERM §10) |
+| `runner.failure_counts`, the breaker | `MaxDeliveryCount`; alerting on DLQ depth | not used by the cloud worker |
+| `runner.poll` | Pub/Sub push → webhook → `history.list` | **no** — deleted in S1 |
+| `runlock` | peek-lock + `maxReplicas: 1` + label check | local only |
+| `scripts/backfill.py` | nothing; the backlog is done locally (ADR-0004) | yes, locally, with `drain` |
 | `scripts/poll.py` | Container Apps + KEDA | **no** |
-| `gmail_client` transport retry | same, inside the worker | yes |
+| `app/runprint.py` | App Insights traces | locally |
+| `gmail_client` error handling, `labels_of` | same, inside the worker | yes |
+| undo changes | same tool, reading Table Storage | yes |
 | correction rows | Table Storage rows; the future similarity-search source | yes |
 
 ---
 
 ## Gate
 
-**Guards written 2026-11-21, before any batch runs.** Nothing is tuned against
-any batch (the lock-box rule from Phase 2 and Phase 3 still holds).
+**Guards written 2026-11-21 and revised 2026-11-23, before any batch runs.**
+Nothing is tuned against any batch or night (the lock-box rule from Phase 2
+and Phase 3 still holds).
 
 **Stop rule, for every step below.** If a message that should have stayed
 visible is found archived:
-1. undo that run's window (`undo_run.py --apply --verify`);
+1. undo that run's windows (`undo_run.py --apply --verify`);
 2. stop;
 3. go back to planning.
 
 1. **Batch 1:** `backfill.py --live --limit 50`, newest first.
    - The human reads every archived message.
    - Pass: the stop rule does not fire, and `Agent/Error` gets no new members.
-   - Reported, not gated: failures, Needs Review count, source mix.
+   - Reported, not gated: failures by `fault`, Needs Review count, source mix.
 2. **Batch 2:** the same, which takes the next 50 newest.
-3. **Batch 3, older mail:** `backfill.py --live --limit 50 --query
-   "before:2024/01/01"`, judged the same way. This is the first look at mail
-   older than anything measured.
-4. **Uncapped:** `backfill.py --live`, run overnight until the queue is empty,
-   one `run_id` per night.
-   - Pass:
-     - failures at most 0.5% of messages processed;
-     - every `Agent/Error` message read and explained;
-     - the undo command for every night recorded here.
-   - A night that breaks the 0.5% stops the backfill for investigation.
-   - Reported: Needs Review by received year, the input to the human's later
-     decision about old mail.
+3. **Batch 3, older mail, in two halves (E10):**
+   - `backfill.py --live --limit 25 --query "before:2024/01/01"`;
+   - `backfill.py --live --limit 25 --query "before:2022/01/01"`.
+
+   Judged the same way. Newest first, an unsplit batch would be almost all
+   December 2023. The split makes sure mail from before 2022 is seen.
+4. **Uncapped:** `backfill.py --live`, overnight, one `run_id` per night,
+   until the queue is empty. **After each night, before the next:**
+   - **The tripwire (E1):**
+     `review_run.py label --run <night> --archived --sample 30 --replied`.
+     Any costly error fires the stop rule. Read as an alarm, not a measure
+     (A1).
+   - **After night 1 only (E2):** a plan-only `undo_run.py` over every window
+     piece of the night completes with no fetch failures.
+   - **Pass:**
+     - message-fault failures at most 0.5% of messages processed
+       (infrastructure failures are not counted; E10);
+     - every new `Agent/Error` message read and explained;
+     - the night's undo commands recorded here.
+   - A night that breaks the 0.5% mark, or trips the breaker, stops the
+     backfill for investigation.
+   - **Reported:** Needs Review by received year, from `received`. This is
+     the input to the human's later decision about old mail.
 5. **Poller, one day:** `poll.py --live` left running.
    - Pass:
      - it exits only when asked, or on an expired token;
-     - `Agent/Error` empty;
+     - `Agent/Error` gains no new members (E10);
      - Needs Review non-empty.
-   - Reported: Needs Review share of poll rows. Whether that is
-     "overwhelming" is the human's judgement, in keeping with the decision
-     above.
+   - Reported:
+     - Needs Review share of poll rows. Whether that is "overwhelming" is the
+       human's judgement.
+     - Cycles ended by infrastructure, and why.
+     - `runner.double_filed`: any message carrying two category labels, which
+       means a confident classification the human has corrected (E13).
 6. **Re-file:** take one message out of Needs Review in Gmail by adding a
    category label. On the next cycle:
    - exactly one `correction` row, with the human's category and the
      original category, confidence and run id;
+   - the row's `action.remove` is `Agent/Needs Review`;
    - `Needs Review` gone;
    - `Processed` kept;
-   - `INBOX` as the human left it, confirmed by re-fetch.
+   - `INBOX` as the human left it, confirmed by re-fetch;
+   - a plan-only undo over the cycle's window plans a full revert without
+     `UnexpectedRow` (E3).
 
 ### Gate results
 
@@ -587,32 +837,51 @@ visible is found archived:
 
 ## Build order
 
-**Current step: none. The plan awaits sign-off.**
+**Current step: 1, re-measure the backlog.** Signed off 2026-11-23; no step
+is built yet.
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
    command with no new file. Recorded in `docs/BACKLOG.md`.
-2. `gmail_client`: transport retry, `httplib2` declared, `labels_of`, and the
-   status in the error text (§1).
-3. `logbook` schema (§8).
-4. `agent`:
-   - `Unavailable`, the failure split and the `extract` catch (§2, A10);
+2. **`gmail_client` (§1):**
+   - the retry set (`OSError`, `HttpLib2Error`, `HTTPException`,
+     `TransportError`);
+   - `RefreshError` → `NotAuthenticated`;
+   - `httplib2` declared;
+   - `fetch_raw` + `parse_message`;
+   - `labels_of`.
+3. **`logbook` schema (§8):** `dead_letter`, the `original_*` fields, `fault`,
+   `received`, `thread_id`, validators.
+4. **`agent` (§2, §3):**
+   - `Unavailable` and the fault classification;
+   - the reordered `classify_and_label`, with the `extract` catch around the
+     pure calls and the classifier split;
    - `dead_letter`;
    - `reconcile_needs_review` and `categories.REFILED_QUERY`;
-   - the seam docstring and the processed-twice test (§3).
-5. `runlock`, wired into the existing writers (`run_pass.py`, `undo_run.py`,
-   `rehearse_undo.py`), plus the lock test (§5).
-6. `runner.drain` and the counting, the printing moved from `run_pass.py`,
-   `scripts/backfill.py`, and the guard map (§4, §6, §9). `DESIGN.md` →
-   Backfill and Concurrency amended.
-7. `runner.poll` and `scripts/poll.py` (§4, §7). `DESIGN.md` amended:
+   - the seam docstring and the processed-twice test.
+5. **`runlock` (§5),** wired into the existing writers (`run_pass.py`,
+   `undo_run.py`, `rehearse_undo.py`), plus the lock test.
+6. **Undo at scale (§10):** `labels_of` and pacing in `undo_run.py`;
+   `select` skips corrections; `windows_for_run`; the five tests.
+7. **The backfill (§4, §6, §9, §11):**
+   - `runner.drain`, the counting and the breaker;
+   - `app/runprint.py`, moved from `run_pass.py`;
+   - `scripts/backfill.py`;
+   - the guard map;
+   - `review_run.py` / `review.py` for Phase 4 runs.
+
+   `DESIGN.md` → Backfill and Concurrency amended.
+8. **The poller (§4, §7):** `runner.poll`, `runner.double_filed` and
+   `scripts/poll.py`. `DESIGN.md` amended:
    - Scope of processing (A9);
    - Error handling (A7, A10);
    - Needs Review reconciliation (A6);
    - Webapp & control flow.
-8. Gate.
+9. **Gate.**
 
-Per `CLAUDE.md`, each step is planned in its own section before it is written,
-and nothing is committed by Claude.
+Steps 5-7 come before any live batch, so the lock, undo at scale and the
+review tool all exist before the first uncapped night. Per `CLAUDE.md`, each
+step is planned in its own section before it is written, and nothing is
+committed by Claude.
 
 ---

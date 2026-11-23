@@ -5,11 +5,19 @@ Personal Gmail classification agent. Read `DESIGN.md` for what and why,
 plan for how that phase is being built and where the code has deliberately
 diverged from it.
 
-**Current phase: 4 — automation. Not yet planned.** There is no
-`docs/PHASE4_PLAN.md` yet, and nothing is built for Phase 4 until one is
-written and signed off. Phase 3 is complete: gate steps 1-4 were done
-2026-11-17, and step 2 failed on action accuracy and proceeded under
-amendment A6. Phase 2 is complete (gate passed 2026-09-14).
+**Current phase: 4 — automation.** `docs/PHASE4_PLAN.md` was signed off on
+2026-11-23. Read its **amendment log** (A1-A12) and its three decisions
+tables, the last of which is the external review (E1-E13). Its Build order
+says which step is current. Two departures from `docs/PLAN.md` to know before
+touching anything:
+- **The gate has no full dry-run backfill.** It runs live batches with a
+  stop rule, then the uncapped backfill with a review between nights.
+- **The seam is `agent.classify_and_label` itself.** There is no
+  `process_one` wrapper and no `RunContext`.
+
+Phase 3 is complete: gate steps 1-4 were done 2026-11-17, and step 2 failed
+on action accuracy and proceeded under amendment A6. Phase 2 is complete
+(gate passed 2026-09-14).
 
 **`docs/LONGTERM_PLAN.md` is the direction beyond v1** - moving the system
 onto Azure (Functions, Service Bus, Container Apps, Foundry, Static Web Apps)
