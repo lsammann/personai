@@ -13,9 +13,8 @@ import base64
 
 import pytest
 from google.auth.exceptions import RefreshError
-from googleapiclient.errors import HttpError
 
-from app import agent, classifier, logbook
+from app import agent, classifier, gmail_client, logbook
 from app.agent import classify_and_label
 from app.categories import (
     ERROR,
@@ -333,21 +332,38 @@ def test_a_modify_failure_is_a_failure_row_noting_the_intended_change(monkeypatc
 # --- halts: propagated, no row ----------------------------------------------------
 
 
-@pytest.mark.parametrize("error, where", [
-    (NotAuthenticated("reconnect"), "get"),
-    (RefreshError("invalid_grant"), "get"),
-    (RefreshError("invalid_grant"), "modify"),
-    (http_error(403, "insufficientPermissions"), "get"),
-    (http_error(403, "insufficientPermissions"), "modify"),
-    (TimeoutError("timed out"), "get"),   # transport errors are not wrapped
+@pytest.mark.parametrize("error, where, expected", [
+    (NotAuthenticated("reconnect"), "get", NotAuthenticated),
+    # A rejected refresh mid-run surfaces as NotAuthenticated since Phase 4
+    # step 2 (Q1); it still halts, with no row.
+    (RefreshError("invalid_grant"), "get", NotAuthenticated),
+    (RefreshError("invalid_grant"), "modify", NotAuthenticated),
+    (http_error(403, "insufficientPermissions"), "get", Forbidden),
+    (http_error(403, "insufficientPermissions"), "modify", Forbidden),
 ])
-def test_mailbox_wide_errors_halt_the_run(monkeypatch, error, where):
+def test_mailbox_wide_errors_halt_the_run(monkeypatch, error, where, expected):
     request = FlakyRequest(error, failures=99)
-    # A 403 surfaces as gmail_client's Forbidden; the rest pass through as raised.
-    expected = Forbidden if isinstance(error, HttpError) else type(error)
     with pytest.raises(expected):
         run(monkeypatch, **{f"{where}_request": request})
     assert logged() == []
+
+
+def test_a_transport_failure_after_retries_is_a_fetch_failure_row(monkeypatch, slept):
+    """Interim, between Phase 4 steps 2 and 4. gmail_client now retries a
+    dropped connection and raises what survives as GmailApiError with no
+    status, so the agent records it like any fetch failure and the run goes
+    on. Until step 2 it halted the run instead.
+
+    Step 4 replaces this test: the row gains fault="infrastructure" and
+    agent.Unavailable is raised, ending the run (plan §2)."""
+    request = FlakyRequest(TimeoutError("timed out"), failures=99)
+    row, messages, _ = run(monkeypatch, get_request=request)
+
+    assert request.attempts == gmail_client.MAX_ATTEMPTS
+    assert len(slept) == gmail_client.MAX_ATTEMPTS - 1
+    assert row.error == "fetch: GmailApiError: TimeoutError: timed out"
+    assert messages.modify_calls == []
+    assert logged() == [row]
 
 
 def test_a_bug_is_not_turned_into_a_failure_row(monkeypatch):

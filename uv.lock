@@ -373,6 +373,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "google-api-python-client" },
     { name = "google-auth-oauthlib" },
+    { name = "httplib2" },
     { name = "pydantic" },
     { name = "uvicorn" },
 ]
@@ -389,6 +390,7 @@ requires-dist = [
     { name = "fastapi" },
     { name = "google-api-python-client" },
     { name = "google-auth-oauthlib" },
+    { name = "httplib2" },
     { name = "httpx", marker = "extra == 'dev'" },
     { name = "pydantic" },
     { name = "pytest", marker = "extra == 'dev'" },

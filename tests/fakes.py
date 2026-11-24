@@ -94,9 +94,10 @@ class FakeService:
 class FakeHttpResponse:
     """The two attributes HttpError reads.
 
-    A stub rather than httplib2.Response: httplib2 is a transitive dependency
-    of google-api-python-client, not one this project declares, and reaching
-    through to it in tests would make an undeclared package load-bearing.
+    A stub rather than httplib2.Response, because HttpError needs nothing
+    more. httplib2 is declared since Phase 4 step 2, but only so `gmail_client`
+    can catch `ServerNotFoundError`; nothing here needs to build its
+    responses.
     """
 
     def __init__(self, status: int):

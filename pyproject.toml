@@ -10,6 +10,12 @@ dependencies = [
     "uvicorn",
     "google-api-python-client",
     "google-auth-oauthlib",
+    # Never used to make a request: it is googleapiclient's transport, not
+    # our choice. Declared because gmail_client catches one of its classes,
+    # ServerNotFoundError - httplib2 re-raises a DNS failure as that rather
+    # than OSError, so a wifi drop cannot be retried without naming it
+    # (Phase 4 step 2, finding 8).
+    "httplib2",
     # Free - fastapi requires pydantic regardless, so hand-writing the config
     # validation would be more code for the same dependency.
     "pydantic",

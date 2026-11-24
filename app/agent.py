@@ -18,9 +18,14 @@ promotional domain stays visible - the order the Phase 2 eval scored.
 or a classifier that gave no answer becomes a failure row: no labels, not
 even `Agent/Processed`, so the message retries next run. Errors that are
 about the whole mailbox - auth, any 403 (`gmail_client.Forbidden`) - are not
-caught and halt the run, as is anything else: a transport error, or a bug in
-this code. Catching `Exception` here would turn a bug into one quiet failure
-row per message (step 7 decision Q2).
+caught and halt the run, as is anything else: a bug in this code. Catching
+`Exception` here would turn a bug into one quiet failure row per message
+(step 7 decision Q2).
+
+A dropped connection is retried inside `gmail_client` (Phase 4 step 2), and
+what survives arrives as a `GmailApiError` with no status. Until Phase 4
+step 4 classifies that as infrastructure and ends the run, it is a failure
+row like any other Gmail error, and the run goes on.
 
 Phase 3 never dead-letters: one failure never becomes `Agent/Error`, and
 nothing counts failures across runs. That is Phase 4.

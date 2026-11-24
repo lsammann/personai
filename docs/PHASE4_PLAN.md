@@ -837,7 +837,7 @@ visible is found archived:
 
 ## Build order
 
-**Current step: 2, `gmail_client`.** Step 1 done 2026-11-24.
+**Current step: 3, the `logbook` schema.** Steps 1 and 2 done 2026-11-24.
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
@@ -848,6 +848,10 @@ visible is found archived:
      terminal state. Arrivals are about 21 a day. A full pass is about
      16.4-22.0 h.
 2. **`gmail_client` (§1):**
+   - **Done 2026-11-24** (Step 2 implementation). The transport list is
+     judged by a predicate, `_transient`, after code review (C1-C10). A
+     dropped connection is a fetch failure row until step 4. Startup auth
+     (C6) is deferred to step 8.
    - the retry set (`OSError`, `HttpLib2Error`, `HTTPException`,
      `TransportError`);
    - `RefreshError` → `NotAuthenticated`;
@@ -876,7 +880,9 @@ visible is found archived:
 
    `DESIGN.md` → Backfill and Concurrency amended.
 8. **The poller (§4, §7):** `runner.poll`, `runner.double_filed` and
-   `scripts/poll.py`. `DESIGN.md` amended:
+   `scripts/poll.py`. Also startup auth, deferred from step 2 (C6): a
+   retryable `RefreshError` or a `TransportError` in `auth.load_credentials`,
+   and what the dashboard shows while it lasts. `DESIGN.md` amended:
    - Scope of processing (A9);
    - Error handling (A7, A10);
    - Needs Review reconciliation (A6);
@@ -889,3 +895,319 @@ step is planned in its own section before it is written, and nothing is
 committed by Claude.
 
 ---
+
+## Step 2 implementation
+
+**Status: AGREED 2026-11-24**, with Q1-Q3 as recommended. **Amended twice the
+same day.** First, at review (finding 8), the transport list was narrowed to
+the classes that are actually transient, replacing §1's whole `HttpLib2Error`
+and `HTTPException`. Then, after an independent code review of the built
+step, the list became a predicate, `_transient`, and a retryable
+`RefreshError` stopped being retried (see Decisions taken (code review)). Where
+the code block below and that section disagree, the later section holds. Covers §1. The agent keeps calling
+`fetch`, and the reordering that uses `fetch_raw` + `parse_message`
+separately is step 4. One agent behaviour does change, in the interim; see
+Changed during build.
+
+### What reading the code turned up
+
+Checked against the installed packages (`google-auth` 2.57.1,
+`google-auth-httplib2` 0.4.2, `httplib2` 0.32.0,
+`google-api-python-client` 2.200.0, Python 3.12):
+
+1. **None of the four transport exceptions overlap `HttpError`, and three of
+   them are not `OSError`.** `google.auth.exceptions.TransportError` and
+   `RefreshError` both derive from `GoogleAuthError` → `Exception`.
+   `httplib2.HttpLib2Error` and `http.client.HTTPException` derive straight
+   from `Exception`. Only socket errors are `OSError`. Today any of these
+   escapes `_execute` raw. Which members of those hierarchies to catch is
+   finding 8.
+2. **A token refresh mid-run happens inside `request.execute()`.**
+   `google_auth_httplib2.AuthorizedHttp` refreshes the hourly access token
+   in-line. A network failure there is re-raised as `TransportError`, and a
+   rejected refresh as `RefreshError`. So `_execute` is the right place to
+   catch both. `auth.load_credentials` only covers the refresh made when
+   `service()` is built.
+3. **`RefreshError` is not always "re-consent".** It carries `.retryable`.
+   google-auth sets it to `True` for token-endpoint 5xx, `server_error` and
+   `temporarily_unavailable`, after its own retries. It sets it to `False`
+   for `invalid_grant`, which is what an expired or revoked refresh token
+   gives (seen live on 2026-11-24). §1 maps every `RefreshError` to
+   `NotAuthenticated`, so a short Google auth outage would stop the poller
+   with a wrong "reconnect" message. See Q1.
+4. **A hung connection cannot block forever.** `googleapiclient` builds its
+   `httplib2.Http` with `DEFAULT_HTTP_TIMEOUT_SEC` = 60 unless a socket
+   default is set, and nothing here sets one. A stall therefore becomes
+   `TimeoutError`, an `OSError`, after 60 s. That matters for an unattended
+   poller. No change is needed, but a test pins it (below).
+5. **`fetch` falls back to the requested id** (`response.get("id",
+   message_id)`). A pure `parse_message(response)` cannot, because it is
+   never given the id. See Q2.
+6. **`scripts/undo_run.py` already catches `RefreshError` itself.** It
+   imports it from `google.auth.exceptions`. Once `_execute` maps it, that
+   catch becomes unreachable. It is left until step 6, which rewrites
+   `undo_run.py`'s reads anyway. Its per-message `except Exception` would also
+   swallow the new `GmailApiError(status=None)` as a per-message failure,
+   which is also step 6's problem (§10).
+7. **`tests/fakes.FakeHttpResponse`'s docstring** says `httplib2` is
+   deliberately not reached in tests because it is undeclared. Declaring it
+   removes that reason. The stub stays, since `HttpError` needs only two
+   attributes, but the docstring is corrected.
+8. **Most of httplib2's and `http.client`'s exceptions are not transient**
+   (added at review, 2026-11-24). httplib2 defines eleven classes. On the
+   request path, only **`ServerNotFoundError`** is a network failure:
+   `httplib2/__init__.py:1402-1404` catches the stdlib's DNS failure
+   (`socket.gaierror`, an `OSError`) and re-raises it as this type, so a
+   Wi-Fi drop arrives as httplib2's class, not as `OSError`. The other ten
+   (`RedirectLimit`, `RedirectMissingLocation`, `RelativeURIError`,
+   `MalformedHeader`, the digest-auth and proxy errors, and
+   `FailedToDecompressContent`) describe a bug or a misconfiguration. Catching
+   the whole `HttpLib2Error` would retry those seven times and then report a
+   bug as "infrastructure". The same holds in `http.client`: `IncompleteRead`,
+   `BadStatusLine` (which `RemoteDisconnected` subclasses) and
+   `ImproperConnectionState` mean a connection that broke or went stale, but
+   `InvalidURL`, `LineTooLong` and `UnknownProtocol` do not. So the list
+   names the transient classes only, and everything else propagates as a
+   bug. Rejected ways to avoid naming httplib2:
+   - matching on the class name as a string, which hides the dependency
+     rather than removing it;
+   - replacing `googleapiclient` with direct REST calls through google-auth's
+     `AuthorizedSession`. That rewrites `gmail_client`'s I/O, the guard and
+     the fakes, and belongs to the ADR-0007 decision.
+
+### `app/gmail_client.py`
+
+```python
+import http.client
+
+import httplib2
+from google.auth.exceptions import RefreshError, TransportError
+
+# SUPERSEDED by `_transient` after code review (C1, C2); kept as agreed.
+# Raised below HttpError: the connection, not the API, failed. Retried with
+# the same backoff; what survives is GmailApiError(status=None), which
+# agent (step 4) treats as infrastructure. Transient classes ONLY (finding 8):
+# the rest of each hierarchy is a bug and must propagate, not be retried.
+TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
+    OSError,                              # socket timeout, reset, SSL
+    httplib2.ServerNotFoundError,         # DNS failure, re-raised by httplib2
+    http.client.IncompleteRead,           # connection cut mid-body
+    http.client.BadStatusLine,            # incl. RemoteDisconnected
+    http.client.ImproperConnectionState,  # a stale kept-alive connection
+    TransportError,                       # network failure during token refresh
+)
+```
+
+`_execute` gains two `except` clauses after `HttpError`:
+
+```python
+        except RefreshError as error:
+            if not error.retryable:                       # Q1
+                raise NotAuthenticated(
+                    "The refresh token was rejected mid-run. Reconnect via "
+                    "/auth/start, then restart."
+                ) from error
+            failure = error
+        except TRANSPORT_ERRORS as error:
+            failure = error
+        # both: retried with the same equal-jitter backoff, counted in
+        # retry_count; on the final attempt
+        #   raise GmailApiError(f"{type(failure).__name__}: {failure}",
+        #                       status=None) from failure
+```
+
+The backoff loop is shared, not copied. The `HttpError` branch keeps its own
+`_retryable` check, and the delay computation moves to a small `_backoff
+(attempt)` helper so all three branches sleep the same way.
+
+```python
+def fetch_raw(svc, message_id: str) -> dict
+    # unchanged call; docstring now says it is the network half of fetch,
+    # and the agent's (from step 4), not only the measurement scripts'
+
+def parse_message(response: dict) -> Message
+    # pure: the body of today's fetch, moved. No I/O, no svc.
+    # id = response["id"] (Q2); every other field keeps today's tolerant .get
+
+def fetch(svc, message_id: str) -> Message
+    return parse_message(fetch_raw(svc, message_id))   # existing callers unchanged
+
+def labels_of(svc, message_id: str) -> tuple[str, ...]
+    # messages.get(userId="me", id=..., format="minimal") through _execute;
+    # returns tuple(response.get("labelIds") or ()). No body, no headers.
+```
+
+**Retrying non-idempotent calls on a transport error.** `modify` sets labels
+rather than toggling them, so a retry is a no-op (§1). `labels.create` can
+409 on a retry if the first call landed, which is the same case its docstring
+already covers for a lost 5xx. `list` and `get` are reads.
+
+### `pyproject.toml`
+
+`uv add httplib2`: a bare name, like every other entry (Q3). The comment says
+it is declared to catch one class, `ServerNotFoundError`, and is never used to
+make a request; the transport is `googleapiclient`'s choice, not ours. It is
+already installed at 0.32.0, so the lock file should change only to list it
+as a direct dependency.
+
+`google-auth` and `requests` are left out of this step, although both are
+imported directly and declared nowhere. They are recorded in
+`docs/BACKLOG.md` → Undeclared direct dependencies, a pre-existing issue
+this step only makes one import worse.
+
+### The guard
+
+No change. `labels_of` is `("messages", "get")`, already on
+`ALLOWED_API_CALLS`. The guard records the call chain, not its arguments, so
+`format="minimal"` needs no entry. `parse_message` makes no API call.
+
+### Tests (`tests/test_gmail_client.py`, using `FlakyRequest`)
+
+- Each class in `TRANSPORT_ERRORS`, one instance each (parametrised), is
+  retried until it succeeds. `RemoteDisconnected` is included as the case that
+  is both an `OSError` and a `BadStatusLine`.
+- A non-transient member of each hierarchy (`httplib2.RedirectLimit`,
+  `httplib2.RelativeURIError`, `http.client.InvalidURL`) is raised on the
+  first attempt: unchanged, not retried, and not wrapped as `GmailApiError`
+  (finding 8).
+- A transport error that outlasts every attempt becomes `GmailApiError` with
+  `status is None`, `__cause__` the original, and the type name in the text.
+- Transport retries count in `retry_count` and use the same capped,
+  equal-jitter delays. This is checked through the existing sleep-recording
+  fixture.
+- A non-retryable `RefreshError` becomes `NotAuthenticated` on the first
+  attempt, with no retries.
+- A retryable `RefreshError` is retried, and if it survives it becomes
+  `GmailApiError(status=None)`, not `NotAuthenticated` (Q1).
+- `NotAuthenticated` is not a `GmailApiError`. This pins that the agent's
+  `except GmailApiError` cannot turn an expired token into a failure row
+  per message.
+- `parse_message` with the existing `fetch` test's response gives the same
+  `Message`. The test touches no fake service, which shows it is pure.
+- `parse_message` on a response without `"id"` raises (Q2).
+- `fetch` equals `parse_message(fetch_raw(...))`. The existing fetch test is
+  kept unchanged as the regression check.
+- `labels_of` sends `format="minimal"` and returns the label ids as a tuple.
+  A response with no `labelIds` gives `()`.
+- A real `httplib2.Http` from `googleapiclient.http.build_http()` has a
+  non-`None` timeout (finding 4). This pins the property the retry relies on.
+
+### Not in this step
+
+- The agent's use of the split, `fault`, and `Unavailable`: step 4.
+- `undo_run.py`'s `RefreshError` catch and per-message `except Exception`:
+  step 6 (finding 6).
+- Startup auth, deferred to step 8 (C6). A retryable `RefreshError` while
+  `service()` refreshes at startup (`auth.load_credentials`) still reads as
+  "re-consent". A `TransportError` there still propagates as a traceback. This
+  happens only at process start, where exiting is the right outcome; the
+  poller is started by a human.
+
+### Files touched
+
+`app/gmail_client.py`, `tests/test_gmail_client.py`, `tests/fakes.py`
+(docstring), `tests/test_agent.py` (see below), `pyproject.toml`, `uv.lock`.
+
+### Design questions
+
+- **Q1 — `RefreshError` by `.retryable`.** *Recommended:* non-retryable →
+  `NotAuthenticated`; retryable → retried as transport, then
+  `GmailApiError(None)` (infrastructure, so the poller ends the cycle and
+  tries again later). This departs from §1's "every `RefreshError`". The
+  rejected option, mapping all of them, treats a Google 503 at the token
+  endpoint as an expired consent, which stops the poller for a fault that
+  fixes itself.
+- **Q2 — `parse_message` and a missing id.** *Recommended:* `response["id"]`,
+  strict. A `messages.get` response without an id is malformed. Under A10
+  it becomes an `extract:` failure, and the agent never writes using an id it
+  invented. The rejected option, `parse_message(response, message_id)`, keeps
+  today's fallback but gives the pure function an argument that exists only
+  to cover a response Gmail never sends.
+- **Q3 — `httplib2` unpinned.** *Recommended:* a bare name, like the rest of
+  `pyproject.toml`, with `uv.lock` doing the pinning. The exception classes
+  caught here have existed across httplib2's 0.x history.
+
+### Changed during build, 2026-11-24
+
+- **The agent's handling of a dropped connection changes now, not in step 4.**
+  This section first said nothing outside `gmail_client` would change, but
+  `test_agent.test_mailbox_wide_errors_halt_the_run` showed otherwise. A
+  `TimeoutError` used to escape `_execute` raw and halt the run. Now it is
+  retried and then raised as `GmailApiError(status=None)`. The agent catches
+  `GmailApiError` on fetch, so it writes a `fetch:` failure row and the run
+  continues. Each message costs about 47 s of backoff when the connection
+  fails at once (unreachable, refused). When every attempt times out, it is
+  seven 60 s timeouts plus the backoff, about 8 minutes, so a 25-message live
+  run through an outage would take about 3 hours (code review C4). `--live`
+  is not blocked; it is simply not run before step 4. That holds until step 4
+  makes it `fault="infrastructure"` and raises `Unavailable`. It is
+  harmless meanwhile: no live run is planned before step 4, and a row with
+  `error` but no `fault` reads as uncounted (§8). The case moved out of the
+  halt test into
+  `test_a_transport_failure_after_retries_is_a_fetch_failure_row`, which says
+  step 4 replaces it.
+- **A rejected refresh still halts, as `NotAuthenticated`.** The halt test's
+  two `RefreshError("invalid_grant")` cases now expect `NotAuthenticated`
+  (Q1). They still assert that no row is written.
+- **`pyproject.toml` was edited by hand, then `uv lock` was run,** rather
+  than `uv add`, which would have written a `>=` bound (Q3). The lock gained
+  only the two lines listing `httplib2` as a direct dependency. 0.32.0 is
+  unchanged.
+- **The negative test was checked against the mistake it guards against.**
+  With `ServerNotFoundError` put back to `HttpLib2Error`, the `RedirectLimit`
+  and `RelativeURIError` cases fail. Restored afterwards.
+
+### Decisions taken (code review, 2026-11-24)
+
+An independent review of the built step, before commit, made ten findings.
+Each was checked against the installed source before being accepted. The
+human agreed the choices below on 2026-11-24.
+
+| # | Finding | Choice |
+|---|---|---|
+| C1 | Catching every `TransportError` is too broad: during a refresh, `google_auth_httplib2` wraps *every* `HttpLib2Error` and `HTTPException` in it, so a wrapped `RedirectLimit` was retried as an outage | Judge what it wraps: `_transient(error.args[0])`. A `TransportError` wrapping no exception is not transient |
+| C2 | Catching all of `OSError` is too broad: a substituted certificate (`SSLCertVerificationError`), a missing CA bundle (`FileNotFoundError`) | A predicate, `_transient`, over four caught families. **The review's suggested fix was rejected:** `TimeoutError` + `ConnectionError` + SSL would have missed `ENETUNREACH`, `EHOSTUNREACH` and `ENETDOWN`, which are *plain* `OSError` (checked), and "network is unreachable" is what a wifi drop raises at connect. Those count by errno |
+| C3 | `parse_message`'s docstring described step 4's `extract:` handling as current | Docstring corrected: until step 4 the `KeyError` halts the run like any unexpected exception. Behaviour kept (Q2): Gmail never sends a response without an id |
+| C4 | A sustained outage costs about 8 minutes a message before step 4 | Recorded under Changed during build, with the corrected figure. No code |
+| C5 | `agent.py`'s module docstring still said a transport error halts the run | Corrected |
+| C6 | `auth.load_credentials` still reads a *retryable* `RefreshError` at startup as "re-consent" | **Deferred to step 8.** `load_credentials` also backs `auth.status()`, which drives the dashboard, so re-raising there would turn a token-endpoint blip into a 500 page. That is a design question about startup and the dashboard, and `poll.py`'s start is where startup auth is handled. Joins the startup `TransportError` under Not in this step. A shared helper for `error.retryable` was rejected: one attribute does not need a name |
+| C7 | google-auth retries a refresh up to 3 times itself, so 7 attempts here meant up to 21 token requests | A retryable `RefreshError` becomes `GmailApiError(status=None)` on the first attempt, with no retries of our own. This amends Q1's "retried as transport" |
+| C8 | `labels_of` has no caller; `undo_run.py` still fetches bodies to read labels, and its `except RefreshError` is now dead | Step 6, as planned |
+| C9 | The timeout test checked a fresh `build_http()`, not the `Http` that `service()` builds | Pins `service(Credentials(token=...))._http.http.timeout`, reading private attributes, which is accepted in a pin test. It builds offline, as checked under `unshare -n` |
+| C10 | The coverage self-check only required a positive case per class, so widening to a whole family would pass it | One table of `(error, transient?)` in both directions. A self-check requires a positive case for every type and errno rule and a negative one for every caught family |
+
+**What the code is now** (`app/gmail_client.py`):
+
+```python
+TRANSPORT_FAMILIES = (OSError, httplib2.HttpLib2Error,
+                      http.client.HTTPException, TransportError)   # caught, then judged
+TRANSIENT_TYPES = (TimeoutError, ConnectionError, ssl.SSLError, socket.gaierror,
+                   httplib2.ServerNotFoundError, http.client.IncompleteRead,
+                   http.client.BadStatusLine, http.client.ImproperConnectionState)
+UNREACHABLE_ERRNOS = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN})
+
+def _transient(error: BaseException) -> bool
+    # TransportError -> judge args[0]; SSLCertVerificationError -> False;
+    # TRANSIENT_TYPES -> True; else OSError with an UNREACHABLE_ERRNOS errno
+
+# in _execute, after HttpError:
+#   RefreshError, not retryable -> NotAuthenticated
+#   RefreshError, retryable     -> GmailApiError(status=None), first attempt
+#   TRANSPORT_FAMILIES          -> not _transient: re-raised untouched;
+#                                  else retried, then GmailApiError(status=None)
+```
+
+`socket.gaierror` is in the list although httplib2 normally converts it to
+`ServerNotFoundError`. It is transient by definition and costs nothing.
+
+**Each fix was checked against the regression it guards against.** One at a
+time, with the file restored after each:
+- widening to every family member fails 24 tests;
+- dropping the errno rule fails 7;
+- not unwrapping `TransportError` fails 8;
+- retrying a retryable refresh again fails 1.
+
+### Recorded when done
+
+744 tests pass, up from 677, and ruff is clean. Built 2026-11-24, amended
+after code review the same day, and left uncommitted for the human.

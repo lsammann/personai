@@ -512,6 +512,39 @@ a decision, at minimum on retrying these in `_execute` and on whether one
 halts a cycle or only skips the message. Catching them means naming the HTTP
 library underneath (`httplib2`), which the project uses without declaring.
 
+**Addressed by Phase 4 step 2** (`docs/PHASE4_PLAN.md` → Step 2
+implementation). Transient transport errors are retried in `_execute`, and
+what survives becomes `GmailApiError(status=None)`. `httplib2` is declared to
+catch its one transient class, `ServerNotFoundError`.
+
+## Undeclared direct dependencies — `google-auth` and `requests`
+
+Found 2026-11-24, while planning Phase 4 step 2. Two packages the code relies
+on directly appear nowhere in `pyproject.toml`. They are installed only
+because something declared happens to pull them in:
+
+- **`google-auth`** is imported by name in `app/auth.py`, `app/gmail_client.py`,
+  `scripts/undo_run.py` and `tests/test_agent.py` (`google.auth.exceptions`,
+  `google.auth.transport.requests`, `google.oauth2.credentials`). It arrives
+  through `google-auth-oauthlib` and `google-api-python-client`.
+- **`requests`** is never imported by name, but `app/auth.py` uses
+  `google.auth.transport.requests.Request` to refresh the token, and that
+  module needs `requests`. `google-auth` treats it as an optional extra and
+  does not require it. Here it arrives through `google-auth-oauthlib` →
+  `requests-oauthlib` → `requests`.
+
+Both are invisible today. They would break if `google-auth-oauthlib` ever
+dropped `requests-oauthlib`, or if the OAuth flow were replaced. `requests`
+breaks at the first token refresh, with an `ImportError` raised from
+`auth.py`. This is the same issue `httplib2` had before step 2, and it
+predates Phase 4.
+
+The likely fix is to declare `google-auth[requests]`: `google-auth`, plus the
+extra that names the transport `auth.py` actually uses. It needs its own
+justification under `CLAUDE.md`'s dependency rule, which this note does not
+attempt. Not fixed in step 2, by decision (2026-11-24), to keep that step to
+§1.
+
 ## `categories.py` holds more than categories
 
 Found in Phase 3 step 8. Besides the category enum and prompt letters, it is
