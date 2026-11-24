@@ -837,12 +837,16 @@ visible is found archived:
 
 ## Build order
 
-**Current step: 1, re-measure the backlog.** Signed off 2026-11-23; no step
-is built yet.
+**Current step: 2, `gmail_client`.** Step 1 done 2026-11-24.
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
    command with no new file. Recorded in `docs/BACKLOG.md`.
+   - **Done 2026-11-24** (`docs/BACKLOG.md` → Re-measured 2026-11-24). The
+     queue is **20,317**: 18,625 in the inbox, 1,692 already archived. Years
+     2019-2025 are unchanged from September. No received mail is in a
+     terminal state. Arrivals are about 21 a day. A full pass is about
+     16.4-22.0 h.
 2. **`gmail_client` (§1):**
    - the retry set (`OSError`, `HttpLib2Error`, `HTTPException`,
      `TransportError`);

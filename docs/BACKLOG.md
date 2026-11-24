@@ -58,6 +58,61 @@ project exists to solve.
 2023 is only 1,578 messages. This matters because it limits how much a date
 cutoff can buy: trimming to one year still leaves a third of the mail.
 
+## Re-measured 2026-11-24 (Phase 4 step 1)
+
+Counted read-only with `gmail_client.count` over the backfill's own queue,
+`agent.queue_query()`, rather than by re-running `spike_gmail.py`. That query
+is:
+
+```
+-in:sent -in:drafts -in:chats -label:"Agent/Processed" -label:"Agent/Error"
+```
+
+Year buckets are `after:Y/01/01 before:Y+1/01/01` appended to that query.
+These are date strings in the account's timezone, the same boundaries as the
+September table, so the two are directly comparable. The backfill summary's
+Needs Review by year uses `received` (UTC), so it can differ from these by a
+few messages either side of each New Year.
+
+| | 2026-09-08 | 2026-11-24 | Change |
+|---|---|---|---|
+| **Backfill queue** | 18,668 | **20,317** | +1,649 |
+| — in the inbox | 16,976 | 18,625 | +1,649 |
+| — already archived | 1,692 | 1,692 | 0 |
+| Received mail already `Processed` or `Error` | — | 0 | |
+
+```
+2026   6,236   (+1,649)
+2025   5,441   unchanged
+2024   4,960   unchanged
+2023   2,102   unchanged
+2022     902   unchanged
+2021     446   unchanged
+2020     228   unchanged
+2019       2   unchanged
+pre-2019   0
+sum   20,317   = queue total
+```
+
+What it shows:
+- **2019-2025 are identical to September's, message for message.** Nothing old has been deleted,
+  and the queue query counts exactly what the September survey counted.
+- **All the growth is new mail, and all of it stayed in the inbox.** The
+  archived figure has not moved since September, so no Gmail filter has
+  archived anything since then. The ~1,700 already-archived messages the
+  backfill takes are the same 1,692.
+- **Nothing is in a terminal state.** The undo of Phase 3's one live run left
+  no `Agent/Processed` or `Agent/Error` behind, and the backfill starts from a
+  clean mailbox.
+- **The arrival rate is a little higher than assumed.** 1,649 messages in
+  77 days is about **21 a day**, against the ~18 a day estimated for 2026 in
+  September. Across 2026 to date it is 6,236 in 328 days, about 19 a day.
+- **One full pass:** about 16.4 h at the 2.9 s a message measured at Phase 3
+  gate step 2, or 22.0 h at step 3's 3.9 s. That is still inside the Phase 4
+  plan's 16-22 h. The already-archived part is about 1.4 h.
+
+No retries were needed: about 90 `messages.list` calls, unpaced.
+
 ## Ongoing rate — not a problem
 
 4,587 messages in ~250 days of 2026 is about **18 a day**. At the projected
