@@ -837,7 +837,8 @@ visible is found archived:
 
 ## Build order
 
-**Current step: 3, the `logbook` schema.** Steps 1 and 2 done 2026-11-24.
+**Current step: 4, `agent`.** Steps 1 and 2 done 2026-11-24, step 3
+2026-11-25.
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
@@ -860,8 +861,15 @@ visible is found archived:
    - `labels_of`.
 3. **`logbook` schema (§8):** `dead_letter`, the `original_*` fields, `fault`,
    `received`, `thread_id`, validators.
+   - **Done 2026-11-25** (Step 3 implementation). Only `fault ⇒ error` is a
+     validator. `error ⇒ fault` goes into `append` in step 4 (Q1). Code
+     review added two rules (R2, R3): no model output on a dead-letter or
+     correction row, and every successful row that answered carries its
+     category. All 524 rows in the real log still load, with
+     `skipped == 0`.
 4. **`agent` (§2, §3):**
    - `Unavailable` and the fault classification;
+   - `error ⇒ fault` as a write-time check in `logbook.append` (step 3 Q1);
    - the reordered `classify_and_label`, with the `extract` catch around the
      pure calls and the classifier split;
    - `dead_letter`;
@@ -1211,3 +1219,339 @@ time, with the file restored after each:
 
 744 tests pass, up from 677, and ruff is clean. Built 2026-11-24, amended
 after code review the same day, and left uncommitted for the human.
+
+---
+
+## Step 3 implementation
+
+**Status: AGREED 2026-11-25.** Q1 (a) and Q2 as recommended; Q3 declined;
+Q4 and Q5 as recommended. Covers §8. Schema only: nothing
+that sets the new fields is built here. The agent sets `fault`, `received`,
+`thread_id` and writes `dead_letter` and `correction` rows in step 4. Undo
+learns to skip corrections in step 6.
+
+### What reading the code turned up
+
+1. **Every row in the real log loads under the proposed schema.** Checked
+   read-only on 2026-11-24 with a one-off scratch script, outside the repo
+   and not kept (review R4). It subclasses today's `Record` with the six fields, the `Source` value
+   and the validators below, then validates every line of
+   `data/classifications.jsonl` twice: once under today's `Record` as a
+   baseline and once under the subclass. It prints counts only, no ids,
+   senders or subjects. Result:
+   - 524 non-blank lines; 524 load under today's schema, 524 under the
+     proposed one.
+   - Shapes: 510 `model` dry, 12 `model` live, 2 `reply` dry. All
+     `run_kind="manual"`. **No failure rows**, no `correction` or
+     `dead_letter` rows, and no row removes an `Agent/` label.
+   - No row already carries any of the six new keys, and no key on disk is
+     missing from the proposed model.
+
+   The check is repeated against the built code, through `logbook.read_all`
+   (expecting `skipped == 0`), before the step is recorded as done.
+2. **"`fault` is set if and only if `error` is set" cannot land whole in
+   this step.** Two reasons:
+   - **Writers that exist today build failure rows without `fault`.**
+     `agent.classify_and_label` has three (`fetch`, `classify`, `modify`),
+     and step 2's interim behaviour (Changed during build) means a dropped
+     connection writes one now. Test fixtures do the same:
+     `test_review.failure_row`, `test_undo.row(error=...)`, and five tests
+     in `test_logbook.py`. Requiring `fault` now means doing step 4's
+     fault classification in step 3.
+   - **A validator cannot be strict on write and tolerant on read.**
+     Validators run on construction *and* in `read_all`'s
+     `model_validate_json`. `read_all` turns a validator failure into a
+     skipped line. So an old failure row with no `fault` would not be "read
+     tolerantly as uncounted", as §8 says. It would vanish and be counted as
+     damage. See Q1.
+3. **Two parsing fallbacks would become recorded facts.**
+   `gmail_client._internal_date` returns the epoch (1970-01-01) when
+   `internalDate` is missing, and `parse_message` gives `thread_id=""` when
+   `threadId` is missing. Copied straight into `received` and `thread_id`,
+   that would put 1970 in the "Needs Review by received year" report, and
+   `""` as a thread. Gmail always sends both, so this is a robustness
+   point, not a measured problem. Mapping them to `None` is the row
+   builder's job, in step 4 (Q4).
+4. **Consumers of `Record`, and when each first meets a new row shape.**
+   Nothing writes the new shapes before step 4, and no live run happens
+   before step 7, so none of these breaks in this step:
+   - **`undo.applied` / `select`:** a `dead_letter` row adds `Agent/Error`,
+     which is in `AGENT_LABELS`, and removes nothing, so it already passes
+     the shape check and counts as applied. That is the intended result
+     (§10), and it means `orphans` treats it as explained. A `correction`
+     row raises `UnexpectedRow` until step 6 makes `select` skip it. That
+     is what `undo.py`'s docstring predicted.
+   - **`review.run_rows`** raises on two rows for one message in a run.
+     A failure row followed by a `dead_letter` row in the same run would
+     trigger it. Step 7 (§11) replaces it.
+   - **`agent.RunTally.add`** would count a `dead_letter` row under
+     `by_source`. It is never passed one until `drain` (step 7).
+   - **`scripts/run_pass.py`'s `_describe`** formats `row.source` only on
+     the success branch, so it is unaffected.
+   - **`test_agent`'s `logged() == [row]` equalities** compare two
+     `Record`s whose new fields are both `None`, so they hold.
+5. **Every new row grows by six `null` keys.** `append` uses
+   `model_dump_json()` with no exclusions. That is about 120 bytes on a
+   row averaging about 860 bytes today (452,224 bytes / 524 rows), or
+   roughly 2.4 MB across a 20,000-message backfill. See Q5.
+6. **A Needs Review decision always carries a category and a confidence.**
+   `decision.decide` sets both before checking the threshold. So the
+   correction's original, which is the newest applied *model* row (§3),
+   always has all three `original_*` values. That was the argument for
+   Q3's rule, which was declined.
+7. **A correction or dead-letter attempt that fails is not specified.**
+   §3 says a 404 on `labels_of` in `dead_letter` writes no row, and an
+   infrastructure failure raises `Unavailable`. It does not say whether
+   either, or a failed reconciliation modify, writes a failure row, and
+   under which `source`. The validators below allow a failed `correction`
+   row with an empty change, and forbid a `dead_letter` row with an error
+   (§8). That is a step 4 decision, recorded here so it is not made by
+   accident.
+
+### `app/logbook.py`
+
+```python
+from app.categories import ERROR, NEEDS_REVIEW, Category
+
+# `dead_letter` is `agent.dead_letter` (§3): Agent/Error alone, INBOX kept.
+Source = Literal["model", "prefilter", "reply", "correction", "dead_letter"]
+
+# Whose fault a failure was (A7, §2). Only "message" counts toward
+# dead-lettering; "infrastructure" ends the run or the poll cycle.
+Fault = Literal["message", "infrastructure"]
+
+
+class Record(BaseModel):
+    ...
+    message_id: str
+    sender: str = ""
+    subject: str = ""
+    # When Gmail received the message (`Message.internal_date`), and its
+    # thread. Set whenever parsing succeeded (step 4). Recorded from Phase 4
+    # for the same reason as run_id: a field added later is absent from every
+    # row written before it. `received` gives Needs Review by received year
+    # (E7); `thread_id` gives the replied-thread review (E1).
+    received: dt.datetime | None = None
+    thread_id: str | None = None
+
+    source: Source | None
+    category: Category | None = None        # on a correction: the human's choice
+    confidence: float | None = None
+    # Correction rows only (§3): the model row the human overrode. Structured
+    # fields, not note text, so a correction can be joined to its original
+    # without parsing (planning session decisions table).
+    original_category: Category | None = None
+    original_confidence: float | None = None
+    original_run_id: str | None = None
+    ...
+    error: str | None = None
+    # Failure rows only. Whose fault, so counting never parses `error` (A7).
+    fault: Fault | None = None
+    note: str | None = None
+```
+
+Placement is for reading the row: message facts beside `sender`/`subject`,
+the original beside the category it was replaced by, `fault` beside
+`error`. JSON key order changes for new rows; nothing reads by position.
+
+`_consistent` gains four rules. It stays one validator, and its docstring
+becomes "eight rules":
+
+```python
+        originals = (self.original_category, self.original_confidence,
+                     self.original_run_id)
+        if self.source != "correction" and any(v is not None for v in originals):
+            raise ValueError("original_* fields belong only on a correction row")
+        if self.fault is not None and self.error is None:                # Q1
+            raise ValueError("a row with a fault must carry an error")
+        if self.source == "dead_letter":
+            if self.error is not None:
+                raise ValueError("a dead_letter row carries no error")
+            if self.action.remove or set(self.action.add) - {ERROR}:    # Q2
+                raise ValueError("a dead_letter row's change is at most +Agent/Error")
+        if self.source == "correction":
+            if self.action.add or set(self.action.remove) - {NEEDS_REVIEW}:  # Q2
+                raise ValueError("a correction row's change is at most -Agent/Needs Review")
+```
+
+These rules sit beside the existing four, which already apply to the new
+shapes:
+- a `dead_letter` or `correction` row with a change must carry
+  `prior_labels` (rule 1); both get them from `labels_of`;
+- a dry run has no `labels_after` (rule 3);
+- a failed row changes nothing (rule 2).
+
+The `retained_mass` comment ("None for prefilter hits and corrections")
+gains dead-letter rows. `read_all` and `append` are unchanged.
+
+### Tests (`tests/test_logbook.py`)
+
+**Old rows stay valid:**
+- A line shaped exactly like a Phase 3 row (today's `record()` dumped, with
+  the six new keys removed from the JSON) reads with `skipped == 0` and all
+  six fields `None`.
+- A Phase 3 failure row (`error` set, no `fault`) reads as a row, not as a
+  skipped line (Q1).
+
+**Round trips:**
+- `received` (tz-aware) and `thread_id` survive `append` → `read_all`, and
+  `received` is written as ISO 8601 with its offset.
+- A correction row with all three `original_*` values, and
+  `action.remove == (NEEDS_REVIEW,)`, round-trips. `original_category`
+  serialises as its label name, like `category`.
+- A failure row with `fault="message"`, and one with
+  `fault="infrastructure"`.
+- A live `dead_letter` row adding `Agent/Error` with `prior_labels` and
+  `labels_after`, and a dry one without `labels_after`.
+
+**Refused at construction (strict writes):**
+- `fault` on a row with no error.
+- `fault="whenever"`, and `source="dead_letter"` accepted while
+  `"dead-letter"` is refused. These extend the existing parametrised
+  unknown-enum test.
+- Each `original_*` field on a `model` row (parametrised over the three).
+- A correction that adds anything, or removes `INBOX` (parametrised).
+- A `dead_letter` row that removes `INBOX`, adds `Agent/Processed`, or
+  carries an `error` (parametrised).
+
+**Pinned as the step 3 state, to change in step 4:**
+- A failure row with an `error` and no `fault` can still be built and
+  appended. Its docstring says step 4 moves `error ⇒ fault` into `append`
+  (Q1), and that this test changes then.
+
+The existing tests, and every consumer's (`test_agent`, `test_undo`,
+`test_review`), run unchanged. That is the check that nothing reading
+`Record` broke. Ruff clean.
+
+### Not in this step
+
+- Setting any of the fields: `fault`, `received`, `thread_id` on the
+  agent's rows; `dead_letter` and `correction` rows (step 4).
+- The `error ⇒ fault` direction, as a write-time check in `append` (step 4,
+  Q1).
+- Mapping the epoch and `""` fallbacks to `None` (step 4, finding 3).
+- Whether a failed `dead_letter` or reconciliation writes a row, and with
+  which `source` (step 4, finding 7).
+- `undo.select` skipping corrections, and the dead-letter undo test (step 6,
+  §10).
+- `review.run_rows`, `RunTally` and `failure_counts` reading the new rows
+  (step 7).
+
+### Files touched
+
+`app/logbook.py`, `tests/test_logbook.py`, and this plan (Build order, once
+done). After code review, also `tests/test_undo.py`, for its `row()`
+fixture (R3). Nothing in `data/` is changed or committed; the log is only read.
+
+### Design questions
+
+- **Q1 — `fault` and `error`: which direction is enforced, and where.**
+  **Agreed 2026-11-25 (option a).** The validator enforces `fault ⇒ error` now. Step 4 adds
+  `error ⇒ fault` as a check in `logbook.append`, not in the validator,
+  in the same diff that makes the agent set `fault` on every failure.
+  Writes are then strict both ways, and reads still accept old and
+  interim failure rows as rows, which is what §8's "read tolerantly as
+  uncounted" needs (finding 2). `runner.counts_toward_dead_letter`
+  already reads `fault == "message"`, so a row with no `fault` is
+  uncounted by construction. Rejected:
+  - **the full "iff" validator now:** it pulls step 4's fault
+    classification into this step and turns old failure rows into skipped
+    lines;
+  - **pydantic validation context** (strict when built, lenient when
+    read): `Record(...)` takes no context, so `append` would have to
+    re-validate anyway. That is more machinery than one `if`;
+  - **never enforcing `error ⇒ fault`, leaving it to the agent's tests:**
+    a counted failure the writer forgot to classify would then be
+    silently uncounted, and the breaker would never see it.
+- **Q2 — "at most", not "exactly", for the dead-letter and correction
+  changes.** **Agreed 2026-11-25**, as §8 words it. The validators guard what undo
+  must be able to invert safely: nothing outside `+Agent/Error`, nothing
+  outside `-Agent/Needs Review`. Whether the change is *non-empty* is the
+  writer's behaviour. The terminal-state check makes it always so for
+  `dead_letter`, and step 4's tests assert that. Rejected: "exactly",
+  which would also forbid the failed, empty-change correction that
+  finding 7 leaves open for step 4.
+- **Q3 — `original_*` all set or all `None`.** **Decided 2026-11-25: no.**
+  The human judged it unnecessary protection. Only §8's rule stays: the
+  `original_*` fields may appear only on a correction row. Finding 6 still
+  holds, so a partial set would be a bug, but step 4's tests are where that
+  is caught.
+- **Q4 — No validators on `received` or `thread_id`.** **Agreed
+  2026-11-25.**
+  types only, like `timestamp`, which has no timezone check either. The
+  epoch and `""` fallbacks are mapped to `None` where the row is built
+  (step 4), which is the only place that knows they are fallbacks.
+  Rejected: `logbook` refusing `received == epoch` or `thread_id == ""`.
+  That makes the log schema know `gmail_client`'s fallback values, and
+  makes a whole row unwritable over one optional field.
+- **Q5 — Keep writing `null` for unset fields.** **Agreed 2026-11-25**, as
+  today. About 2.4 MB over the backfill (finding 5) is not worth a
+  behaviour change. `exclude_none` would also change every existing field's
+  on-disk shape, and an absent key cannot be told apart from a row written
+  before the field existed. Rejected: `model_dump_json(exclude_none=True)`.
+
+### Changed during build, 2026-11-25
+
+- **The correction rule is one `if`, not two.** The agreed snippet nests
+  `if self.action.add or ...` inside `if self.source == "correction":`, and
+  ruff's SIM102 refuses that. The two conditions are joined with `and`,
+  which behaves the same. The dead-letter block stays nested because it
+  holds two rules.
+- **The unknown-enum test now checks *which* field was refused.** Extending
+  it with `fault="whenever"` exposed a weakness. `record()` has no `error`,
+  so the row would break `fault ⇒ error` too, and a bare
+  `pytest.raises(ValueError)` could not tell the two refusals apart. Field
+  errors stop pydantic before the `after` validator runs, so today it is the
+  enum that fails. The test now asserts that the error's `loc` is exactly
+  that field, for all four cases, including the two that existed before.
+- **`_consistent`'s docstring explains why only one direction is checked**,
+  so step 4 finds the reason in the code as well as here.
+- **Two rules were added, and a fourth file touched, after code review.**
+  See the table below.
+
+### Decisions taken (code review, 2026-11-25)
+
+The human reviewed the built step before committing and made four findings.
+Each was checked against the code. The choices below were agreed on
+2026-11-25.
+
+| # | Finding | Choice |
+|---|---|---|
+| R1 | `_consistent`'s docstring said "eight rules", but it has nine `raise`s, because the plan counted the dead-letter block as one rule | The count is dropped: "The rules a row cannot break". A number is one more thing to keep in sync |
+| R2 | Nothing stopped a `dead_letter` row carrying model output (`category`, `confidence`, `distribution`, `retained_mass`). If step 4 built one by copying the classify row, reports would count it as a classification | Enforced in `_consistent`, which restates what `decision.decide_dead_letter` already returns. **Extended to `correction` rows**, except `category`, which is the human's choice there: a confidence next to it could not say whose it was, and the overridden one belongs in `original_confidence`. `model`, `prompt_id` and the thresholds stay allowed. They are settings in force, not output |
+| R3 | A successful correction with `category=None` was accepted, which is useless to the correction corpus. A separate question from Q3, which stands | **Generalised:** a row with no error from `model`, `prefilter`, `reply` or `correction` must carry a `category`. `decision` leaves it None only on a failure or a dead-letter, and all 524 real rows comply. A failed correction may still lack one, which keeps finding 7 open for step 4. Rejected: corrections only, as the review worded it, which is the same `if` with fewer sources |
+| R4 | Finding 1 cited a scratch-directory path that will not survive | Replaced by prose. The check was a one-off, and Recorded when done repeats it through the real `read_all`. Rejected: moving the script into `scripts/` |
+
+**R3 broke a consumer's fixture, and the fixture was changed.**
+`test_undo.row()` built successful `model` rows with no category, because
+undo never reads it. That is a row no writer produces, and the new rule
+exists to forbid exactly that, so the human chose to fix the fixture over
+narrowing the rule. `row()` takes `category=Category.RECEIPTS` and passes
+`None` when `error` is set. Undo's code and every assertion in
+`test_undo.py` are unchanged.
+
+### Recorded when done
+
+- **Tests:** 776 pass, up from 744, and ruff is clean. `test_logbook.py`
+  collects 60, up from 28: 30 new tests (12 of them from the review) and 2
+  new cases on the unknown-enum parametrisation. `test_agent` and
+  `test_review` run unchanged. `test_undo` runs with its `row()` fixture
+  changed and its assertions unchanged (R3).
+- **Each new rule was checked against the regression it guards against.**
+  One at a time, each was disabled (`if False and ...`) and the file was
+  restored afterwards. The first five were measured before the review
+  changes:
+  - `original_*` only on corrections: 3 tests fail;
+  - `fault ⇒ error`: 1;
+  - a dead-letter row with no error: 1;
+  - a dead-letter change of at most `+Agent/Error`: 2;
+  - a correction change of at most `-Agent/Needs Review`: 2;
+  - a successful row carries its category (R3): 4;
+  - no model output on a dead-letter or correction row (R2): 7.
+- **The real log, through the built `logbook.read_all`, read-only:** 524
+  non-blank lines, 524 loaded, `skipped == 0`. Shapes are unchanged from
+  finding 1: 510 `model` dry, 12 `model` live, 2 `reply` dry, all `manual`.
+  No row has an error, and no row carries any of the six new fields. Counts
+  only were printed. Nothing in `data/` was written.
+
+Built 2026-11-25 and left uncommitted for the human.
