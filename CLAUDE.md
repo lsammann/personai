@@ -134,6 +134,52 @@ worth nothing here.
 - Gmail and Ollama are mocked in tests. Model quality is measured by the eval
   set, never asserted in unit tests — they answer different questions.
 
+## Code style
+
+Applies to code written or changed from 2026-11-25. Existing code is not
+rewritten to match; reviewers do not flag lines a diff did not touch.
+
+- **Comments say why, never what.** No comment where the code is clear.
+  One line by default. Where a choice needs its argument, cite the plan id
+  (`# A7`, `# step 3 Q1`) - the plan holds the reasoning, the code does not
+  restate it.
+- **Docstrings:** one line saying what it does, plus the contract (returns,
+  raises) only when the signature does not show it. No history ("added in
+  step 2"), no forecasts ("Phase 5 will").
+- **Test docstrings:** one line saying what breaks if the test is deleted.
+- **Reuse before writing.** Search for an existing helper or constant first
+  (`label_term`, `STOP_LABELS`, `effective_change`, `new_run_id`, ...). A
+  near-duplicate is a finding.
+- **No speculative code:** no parameter, option, abstraction or config
+  value without a caller in the same step, unless the plan names the later
+  need - cite it. No wrapper that only forwards.
+  No defensive branch for a state the types or validators already rule out.
+- **No swallowed errors.** Catch what is named in the plan; let the rest
+  propagate (Phase 3 step 7 Q2).
+- **Tests test this code,** not pydantic, the standard library or a fake.
+
+## Plan style
+
+Applies to step sections written from 2026-11-25.
+
+- **The plan says what the code cannot:** signatures, decision logic,
+  invariants, what is tested and why. No function bodies; a line of code
+  only where the exact expression is the decision.
+- **A design question is for a choice only the human can make:** stored
+  data, Gmail state, external contracts, a hard rule, or anything costly to
+  undo. It gets a recommendation, the rejected options and "would change if",
+  in about 8 lines. Anything else - the status quo, or cheap to reverse - is
+  one line under **Defaults taken** (the choice, and why in a clause); the
+  human can raise any by id.
+- **A finding earns its place by changing what is built or tested.**
+  File:line evidence, three lines at most. Cite plan ids instead of
+  restating them.
+- **Size follows the diff.** Aim for no more lines than the app/ code the
+  step is expected to change. A section that runs longer says why in its
+  first line.
+- **Record, don't retell:** Changed during build and Recorded when done are
+  one line per item.
+
 ## Environment
 
 - CPU-only inference (Ryzen 5 7540U, 6c/12t, no usable GPU). The
