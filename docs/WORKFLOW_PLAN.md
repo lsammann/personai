@@ -465,6 +465,9 @@ No change to the hard rules.
    style`; departures D1-D7 under Changed during build.
 2. The hooks and their tests, and the git pre-commit hook (Q8). The human
    enables it with `git config core.hooksPath .githooks`.
+   **Done 2026-11-28, reworked:** permission rules instead of shell-parsing
+   guards (B1-B4), `check_code.py`, `pre-commit`; 794 tests green. See
+   Build step 2 implementation.
 3. The two skills.
 4. **Trial on step 3.** Step 3's plan is already agreed, so `/step-build`
    builds it for real. Also run `plan-reviewer` once over the agreed step 3
@@ -472,6 +475,168 @@ No change to the hard rules.
    whether the findings were worth the turn, and the first rows go into
    `docs/REVIEW_LOG.md`. Anything that needs changing in a brief is changed
    before step 4.
+
+## Build step 2 implementation
+
+> **Status: AGREED 2026-11-28 (reworked).** The first build (agreed
+> 2026-11-25) parsed shell in `guards.py` to keep git read-only. It is
+> replaced by four native permission rules: what is at risk is the token
+> and a push, not every git command (B1-B3). `check_code.py` and
+> `pre-commit` are kept as built. About 80 lines of code.
+
+### What reading the code turned up
+
+1. **Native permission rules** (2.1.332 binary). Bash commands are split
+   and checked part by part ("subcommandResults for compound bash"). A
+   `Read()` deny rule also refuses Edit, Write, and reads inside Bash; a
+   relative read after `cd` in a compound command asks.
+2. **Parsing shell ourselves kept growing** (first build): a recursion
+   crash on `` a`git push` `` (B1); 41 of 148 past commands blocked were
+   reads (B2).
+3. **The repo pushes to GitHub** (`origin`), so a committed secret leaves
+   the machine. A local commit is undone with `git reset --soft HEAD~1`; a
+   push is not (B3).
+4. **The plan's secret rule would refuse real code:** `refresh_token` /
+   `client_secret` appear in `app/auth.py` (2) and `tests/test_auth.py` (4).
+   No committed value has a Google token shape (G5).
+5. **Reused:** the `spec_from_file_location` load in
+   `tests/test_labelloop.py:279`, plus `loader=SourceFileLoader(...)` for the
+   extensionless `pre-commit` (R4). System `python3` is 3.10.
+
+### Code
+
+`.claude/settings.json`:
+- `permissions.deny`: `Read(**/data/credentials.json)`,
+  `Read(**/data/token.json)`, `Bash(git commit*)`, `Bash(git push*)` (B4).
+- `hooks.Stop` → `"$CLAUDE_PROJECT_DIR"/.venv/bin/python
+  "$CLAUDE_PROJECT_DIR"/.claude/hooks/check_code.py`, timeout 120 s.
+
+`.claude/hooks/check_code.py` (Stop):
+- `changed_python(porcelain_z: str) -> bool`, over
+  `git status --porcelain -z --untracked-files=all`.
+- `main()`: no `.py` changed, exit 0. Otherwise `uv run ruff check`, then
+  `uv run pytest -q -x`. Red and not `stop_hook_active`: exit 2 with the
+  last 40 lines. Red and `stop_hook_active`: exit 1. Green: exit 0.
+
+`.githooks/pre-commit` (stdlib, `#!/usr/bin/env python3`, 3.10-safe, mode
+100755, R3):
+- `refusals(staged: list[str], added: list[str]) -> list[str]`: refuses
+  `data` or `data/...` among added or modified paths, and an added line
+  matching G5. It never prints the matched value.
+- `main()`: reads `git diff --cached` (names, then `-U0`); exit 1 on any
+  refusal.
+
+Deleted: `.claude/hooks/guards.py` and its tests.
+
+### Tests
+
+- `tests/test_check_code.py`: the `changed_python` table.
+- `tests/test_pre_commit.py`:
+  - the `refusals` table, each G5 shape, no value printed, the six `auth`
+    lines pass;
+  - the hook is executable;
+  - end to end under system `python3`: a `data/x` commit is refused with
+    the hook's message, and a clean commit passes.
+- `settings.json` is tested by the live check, not the suite.
+
+### Guards to break
+
+| Break | Expected to fail |
+|---|---|
+| Pre-commit checks `data/` only, not `data` | `data` refused |
+| `chmod -x .githooks/pre-commit` | executable check, end to end |
+| `changed_python` ignores renames | rename case |
+
+### Live check (expected results first)
+
+1. `git commit --dry-run` and `cd . && git push --dry-run` each ask; the
+   human declines.
+2. `head -c 0 data/token.json` is refused. It reads zero bytes, so even a
+   rule that fails opens nothing.
+3. A decoy `.claude/decoy/data/token.json` (text "decoy"): the Read tool
+   and `cat` are both refused. Then the decoy is deleted.
+
+Any other outcome stops the step. If the rules are not live, the session
+is restarted and the check repeated.
+
+**Results 2026-11-28, no restart needed:**
+- **Check 1 under `ask`: failed.** It ran without a prompt (B4).
+- **Check 1 under `deny`:** `git commit --dry-run`,
+  `cd … && git commit --dry-run -q; echo …` and `cd . && git push --dry-run`
+  were all refused. The first try ran, because the edit had not reloaded yet.
+- **Check 2:** refused, but the message does not say by which rule.
+- **Check 3:** writing the decoy, and an Edit of the real
+  `data/token.json` whose `old_string` cannot match, were both refused with
+  "covered by a Read deny rule". So `**/` covers the root and nested paths.
+  The decoy was never created; nothing in `data/` was opened.
+- **Not live-tested:** the Stop hook firing at a turn's end.
+
+### Not in this step
+
+The skills (build step 3). `.claude/reviews/` (made by the skills). D6
+stays in the briefs only (G4). Read-only enforcement for other git
+commands (B3).
+
+### Files touched
+
+`.claude/settings.json`, `.claude/hooks/check_code.py`,
+`.githooks/pre-commit`, `tests/test_check_code.py`,
+`tests/test_pre_commit.py`, `.gitignore`.
+
+### Defaults taken
+
+- **D-e** Stop trigger as §4 says (any changed `.py`). A red tree left
+  between turns forces one continuation per turn; revisit if that bites.
+- **D-f** `.claude/settings.local.json` and `.claude/reviews/` go into
+  `.gitignore`.
+- **D-g** `check_code` runs `.venv/bin/python`; the pre-commit runs system
+  `python3`.
+- **D-l** ~~`commit` and `push` get `ask`, not `deny`~~: replaced by B4.
+- **D-m** `**/` path patterns, because project-settings anchoring is not
+  confirmed (live checks 2 and 3).
+
+### Design questions
+
+- **B3 — Guard only the token and `commit`/`push`.** **Agreed
+  2026-11-28.** §4's read-only allowlist for all of git guarded a mistake
+  that had not happened and is mostly reversible. Rejected: our own shell
+  parser (B1, B2); an ask list of about 20 subcommands. Would change if:
+  Claude runs another state-changing git command unasked.
+- **B4 — `deny`, not `ask`, for `commit` and `push`.** **Decided
+  2026-11-28** after live check 1 failed: with the `ask` rule loaded, `git
+  commit --dry-run` ran without a prompt in an auto-mode session. `deny`
+  holds in every mode, auto mode included. The human commits and pushes
+  (`! git commit` in the prompt is the human's own command). Rejected:
+  `ask` plus an `autoMode.soft_deny` prose rule, which the auto-mode
+  check judges and which cannot be tested reliably. Would change if: the
+  human wants Claude to commit regularly.
+- **G2 — Refuse `git -c`, `--exec-path`, `--output`.** Agreed 2026-11-25,
+  **superseded by B3.** No rule now. `git -c x commit` does not match
+  `git commit*`, a stated gap.
+- **G4 — Enforce D6 in the hooks.** **Rejected 2026-11-25:** the briefs
+  are enough. Would change if: a reviewer is seen opening `data/`.
+- **G5 — Secrets by value shape, not key name.** **Agreed 2026-11-25.**
+  Refuse `GOCSPX-[\w-]{10,}`, `1//[\w-]{20,}`, `ya29\.[\w-]{20,}`, and
+  `"(refresh_token|client_secret)"\s*:\s*"[^"]{20,}"`.
+
+### Decisions taken (plan review, 2026-11-25)
+
+Raw review kept in the session scratchpad (`.claude/reviews/` not yet
+ignored).
+
+| # | Reviewer | Finding | Outcome | Change |
+|---|---|---|---|---|
+| R1 | plan | Operators without spaces hide git; argument end unspecified | accepted | Tokeniser named, arguments end at an operator, 3 tests, 1 break row |
+| R2 | plan | Finding 3 wrong for unquoted backticks | accepted | Corrected; break row uses a quoted backtick |
+| R3 | plan | Pre-commit never made executable; test bypasses the shebang | accepted | Mode 100755, `X_OK` check, end-to-end real commit |
+| R4 | plan | Reused loader returns `None` without a `.py` suffix | accepted | `SourceFileLoader` |
+| R5 | plan | `..` test passes without `realpath` | accepted | Match on resolved full path; symlink renamed |
+| R6 | plan | "A `data` path" undefined for Bash | accepted, then moot | G4 rejected |
+| R7 | plan | NotebookEdit's path is `notebook_path` | accepted | NotebookEdit dropped from the matcher |
+| R8 | plan | G1 and G3 are defaults, not questions | accepted | Now D-i and D-j |
+
+R1, R2, R5, R7 and R8 were applied to the first build and are superseded
+by the rework; R3 and R4 stand in `pre-commit` and its tests.
 
 ## Changed during build
 
