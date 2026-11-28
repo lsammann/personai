@@ -469,6 +469,9 @@ No change to the hard rules.
    guards (B1-B4), `check_code.py`, `pre-commit`; 794 tests green. See
    Build step 2 implementation.
 3. The two skills.
+   **Done 2026-11-28:** both skills, `save_review.py` and its tests, the
+   `REVIEW_LOG.md` skeleton, the How-we-work line; departures S1-S6. See
+   Build step 3 implementation.
 4. **Trial on step 3.** Step 3's plan is already agreed, so `/step-build`
    builds it for real. Also run `plan-reviewer` once over the agreed step 3
    section, read-only, to see what it would have found. The human judges
@@ -637,6 +640,75 @@ ignored).
 
 R1, R2, R5, R7 and R8 were applied to the first build and are superseded
 by the rework; R3 and R4 stand in `pre-commit` and its tests.
+
+## Build step 3 implementation
+
+> **Status: AGREED 2026-11-28**, S1-S6 decided by the human. Two skills of
+> about 110 and 130 lines, plus a 45-line script: the skills are prose, so
+> they are longer than the code they carry.
+
+### What reading the setup turned up
+
+1. **Skill mechanics, 2.1.332 binary.** `disable-model-invocation` blocks
+   the Skill tool. `$ARGUMENTS`, `$ARGUMENTS[n]` and `$<digit>` are
+   substituted anywhere in the body, so the skills hold no other `$`.
+   With no `context`, a skill runs inline, with the session's Agent tool.
+   `allowed-tools` *restricts* the tool set, so it is left out.
+2. **A rebuttal resumes a finished agent.** "Still running" (§3) is not
+   how it works: SendMessage to a completed agent's id resumes it from its
+   transcript with its context. Tested live with a throwaway agent and a
+   codeword.
+3. **A report is a `SubagentHandback` tool call** in the agent's JSONL
+   transcript (`input.message`), one per report and per reply, so it can
+   be saved without retyping.
+4. **Phase plan state:** a built step's Status stays AGREED; done is only
+   in the Build order (`**Done`, `**Current step:`).
+5. **P2 baseline:** 74 = 69 + 5 in `git show --numstat acb4f8d -- app/`,
+   so app lines are added + deleted.
+
+### Built
+
+- `.claude/skills/step-plan/SKILL.md`, `.claude/skills/step-build/SKILL.md`:
+  §3, with S1-S5 and an extra `/step-build` state (built and reviewed,
+  waiting on decisions: stop and ask).
+- `.claude/scripts/save_review.py`: `reports(transcript) -> list[str]`;
+  `main` refuses an existing output (`open(..., "x")`) and a transcript
+  with no report.
+- `tests/test_save_review.py`, `docs/REVIEW_LOG.md` (S6), the §6 line in
+  `CLAUDE.md`.
+
+### Design questions
+
+- **S1 — Raw reviews saved by a script from the transcript.** Agreed.
+  Rejected: the main session retyping them, which passes the review
+  through its author. Would change if: the transcript format changes (the
+  script refuses, rather than guessing).
+- **S2 — Snapshot is porcelain plus a sha256 of every file porcelain
+  lists.** The human's version. Porcelain alone misses a second edit to an
+  already-modified file, which is the plan file in every `/step-plan` and
+  the whole diff in `/step-build`. Taken around each reviewer and rebuttal.
+- **S3 — The review loop is written into each skill.** Agreed: the loops
+  are expected to diverge, and a "Read this other file" step is an
+  indirection the model can skip. About 15 lines duplicated, on purpose.
+- **S4 — Real-data checks stay**, counts only through app code. The
+  session never Reads or `cat`s `data/`.
+- **S5 — Done is read from the Build order.** Not a second record on the
+  Status line.
+- **S6 — Step 3 creates `REVIEW_LOG.md`** with headers, the baseline row
+  and an empty Escaped list, so the trial appends to an agreed layout.
+
+### Defaults taken
+
+- Ids R<n> at plan review, C<n> at build review (zero-failure guard: reviewer `guard`), as the step 2 tables.
+- A rerun's raw file gets `-2`, `-3`; nothing is overwritten.
+- All REVIEW_LOG rows are written by `/step-build`, plan-reviewer's from the plan-review table.
+
+### Recorded when done
+
+- `test_save_review.py`: 4 pass. Dropping the `SubagentHandback` name check fails 2; restored, `cmp` clean.
+- `save_review.py` end to end on the codeword agent's transcript: both reports, in order; a rerun exits 1.
+- Not yet run: either skill. That is build step 4.
+- **For step 4:** "trial on step 3" is stale, since Phase 4 step 3 was built and committed (`acb4f8d`). The live candidate is the uncommitted step 4 DRAFT, which predates Plan style (P3).
 
 ## Changed during build
 

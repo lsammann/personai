@@ -62,6 +62,8 @@ worth nothing here.
   implementation second. Explain trade-offs and name the alternatives that
   were rejected. Surface design questions rather than quietly deciding them
   while writing code.
+- **Steps run through `/step-plan` and `/step-build`.** Reviews come from
+  the agents in `.claude/agents/`, whose briefs are reviewed like code.
 - **Justify every third-party library.** State specifically what the standard
   library cannot do, or does badly enough to matter. "It's conventional" is
   not a reason. This applies to dependencies already present as much as to
