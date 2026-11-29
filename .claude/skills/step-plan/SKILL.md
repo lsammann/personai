@@ -61,7 +61,10 @@ A refusal stops and names the command to run. It never runs the other skill.
 5. Check every finding against the code, the installed source under
    `.venv`, or a cheap run, as **CONFIRMED**, **PARTLY** (true, but the
    impact or fix is wrong) or **WRONG**, always with the evidence. Never
-   drop one. Each PARTLY or WRONG goes back once to the same reviewer with
+   drop one. For each CONFIRMED or PARTLY, search the section for the same
+   pattern elsewhere (the other writer, the other caller, the sibling test)
+   and name every other place in its Checked line, so one decision fixes
+   them all. Each PARTLY or WRONG goes back once to the same reviewer with
    SendMessage (by the id its start returned), carrying the evidence. Take
    the snapshot before and after that too. Its reply is final: whatever is
    still disputed goes to the human as disputed.
