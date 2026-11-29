@@ -14,6 +14,9 @@ wrong (checked WRONG and not accepted), deferred.
 | Phase 4 step 4 | plan-reviewer | 8 | 8 | 0 | 0 | 0 |
 | Phase 4 step 4 | code-reviewer | 3 | 2 | 0 | 0 | 1 |
 | Phase 4 step 4 | quality-reviewer | 9 | 9 | 0 | 0 | 0 |
+| Phase 4 step 5 | plan-reviewer | 6 | 4 | 2 | 0 | 0 |
+| Phase 4 step 5 | code-reviewer | 2 | 2 | 0 | 0 | 0 |
+| Phase 4 step 5 | quality-reviewer | 3 | 2 | 1 | 0 | 0 |
 
 ## Plan size (P2)
 
@@ -24,6 +27,7 @@ lines: added + deleted in app/ for the step.
 |---|---|---|---|
 | Phase 4 step 3 (baseline, before the skills) | 336 | 74 | 4.5 |
 | Phase 4 step 4 | 373 | 411 | 0.9 |
+| Phase 4 step 5 (app/runlock.py is new, so counted by wc, not numstat) | 168 | 36 | 4.7 |
 
 ## Escaped
 

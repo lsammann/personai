@@ -837,8 +837,8 @@ visible is found archived:
 
 ## Build order
 
-**Current step: 5, `runlock`.** Steps 1 and 2 done 2026-11-24, step 3
-2026-11-25, step 4 2026-11-29.
+**Current step: 6, undo at scale.** Steps 1 and 2 done 2026-11-24, step 3
+2026-11-25, steps 4 and 5 2026-11-29.
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
@@ -881,6 +881,10 @@ visible is found archived:
    - the seam docstring and the processed-twice test.
 5. **`runlock` (§5),** wired into the existing writers (`run_pass.py`,
    `undo_run.py`, `rehearse_undo.py`), plus the lock test.
+   - **Done 2026-11-29** (Step 5 implementation). `runlock.exclusive`, an
+     empty never-unlinked `data/agent.lock` with no holder text (H1), and
+     `held_if(take)` (C5), taken by the three writer scripts on `--live` or
+     `--apply`; a write-guard test that every writer script refers to it.
 6. **Undo at scale (§10):** `labels_of` and pacing in `undo_run.py`;
    `select` skips corrections; `windows_for_run`; the five tests.
 7. **The backfill (§4, §6, §9, §11):**
@@ -1940,3 +1944,173 @@ T1 (build and review 4a, then 4b) was not followed: both were built and reviewed
 - **After review:** reconciliation back to `== 404`: 1 (C1); `_modify`'s
   dry-run check removed: 10 (H1); `_terminal` always False: 7, terminal
   check after parse: 2, `prior_labels` set after parse: 1 (H3).
+
+## Step 5 implementation
+
+**Status: AGREED 2026-11-29.** Rewritten after plan review to drop the
+holder text (H1); R1-R4 applied.
+Covers §5 and the lock test. App/ diff about 20 lines (`runlock.py`, one
+line of `config.py`); the three scripts add about 20 more.
+
+### What reading the code turned up
+
+1. **Reused:** `config.DATA_DIR`, beside `LOG_PATH` (`config.py:15-20`);
+   `conftest.isolate_data_dir`, which gains one patch; the write guard's
+   `refers_to` and its two writer lists (`test_write_guard.py:60-75`).
+   `backfill.py` and `poll.py` will join neither list: §9 lists them only
+   under `runner.drain` and `runner.poll`, so step 7's map must feed the
+   lock test (R1).
+2. **The writer scripts on a list are three:** `run_pass.py`,
+   `undo_run.py`, `rehearse_undo.py`. `setup_labels.py` touches no message.
+3. **`rehearse_undo.py --apply` needs the lock too:** its fixtures are
+   received mail without `Agent/Processed`, so a live poller would classify
+   them (`rehearse_undo.py:118-128`).
+4. **§5's "dry runs are only a slowdown" holds for the shared log:** a
+   50,000-char `logbook.append` row traced as one `O_APPEND` `write`.
+5. **The file is never unlinked.** Deleting a lock file races: a waiter that
+   opened the old inode would hold a lock nobody else can see.
+
+### Read-only check: the filesystem under `data/`
+
+Expected, written before running: `config.DATA_DIR` is on a local
+filesystem (`stat -f` type ext2/ext3, btrfs, xfs or tmpfs), and
+`config.DATA_DIR / "agent.lock"` does not exist. **Stops the step if** the
+type is a network or FUSE filesystem (nfs, cifs, fuseblk), where `flock`
+may be emulated or not seen across hosts, or the name is already taken.
+
+Result, 2026-11-29, through `config.DATA_DIR`: type `ext2/ext3` (ext4
+reports so), `agent.lock` absent. The step proceeds.
+
+### `app/runlock.py`
+
+```python
+class Busy(Exception): ...
+
+@contextmanager
+def exclusive() -> Iterator[None]
+```
+
+`config.LOCK_PATH = DATA_DIR / "agent.lock"`, read at call time. Opens it
+with `open("a")`, which creates without truncating; takes
+`flock(LOCK_EX | LOCK_NB)`; on `BlockingIOError` closes and raises
+`Busy("another live writer holds <path>; fuser <path> shows its pid")`;
+else yields, and on exit unlocks and closes. The file stays empty and is
+never removed (finding 5). No holder text, so §5's `holder` parameter and
+E11's ordering go (H1).
+
+### The three scripts
+
+Each takes the lock straight after `require_scopes`, as §6 orders it, and
+only when it writes:
+
+| Script | Taken when |
+|---|---|
+| `run_pass.py` | `--live` |
+| `undo_run.py` | `--apply`, before the log is read, so the plan is made under the lock |
+| `rehearse_undo.py` | `--apply` |
+
+The body after that point moves into `_run(args, ...) -> int`, which takes
+what `main` resolved before the lock: `days_left` in `run_pass.py`,
+`window` and `log_path` in `undo_run.py`, nothing more in
+`rehearse_undo.py` (R4). `main` does `with (runlock.exclusive() if live
+else nullcontext()): return _run(...)`, catching `Busy` to print it and
+return 1.
+
+### Guards to break
+
+- `LOCK_NB` dropped → the busy test hangs; run under `timeout`.
+- Release skipped on an exception → the reacquire-after-raise test fails.
+- The `with` removed from any listed script → the lock guard test fails.
+- **Limit (R2):** the guard test proves a mention, not the condition. At
+  build time the condition is inverted by hand in each of the three
+  scripts and a second live run shown to start, recorded under Recorded
+  when done.
+
+### Tests
+
+- **`tests/test_runlock.py`**, in-process (a second open is a second open
+  file description, so `flock` conflicts within one process): held → a
+  second `exclusive` raises `Busy`; released on normal exit and after an
+  exception, so a third succeeds.
+- **`test_write_guard`:** every `scripts/` path allowed to call a writer
+  entry point refers to `exclusive` (R1). Today that is
+  `MODIFY_LABELS_CALLERS ∪ CLASSIFY_AND_LABEL_CALLERS`. `exclusive` alone,
+  since `refers_to` matches an imported alias but not `ImportFrom.module`
+  (R2).
+- `conftest`: patch `config.LOCK_PATH`.
+
+### Defaults taken
+
+- **L1** Lock only around writes (`--live`, `--apply`), as §5; plan-only
+  undo and dry runs stay free.
+- **L2** `_run(...)` plus a conditional `with`, not re-indenting each
+  `main`; rejected `ExitStack`, which adds a name and no clarity.
+- **L3** `Busy` is printed and exits 1 by each script, not left as a
+  traceback: it is an expected refusal, like `undo_run.py`'s.
+- **L4** No test that the kernel releases on death: it tests Linux, not
+  this code.
+- **L5** `open("a")` rather than `os.open`: with no text to protect, E11's
+  flags no longer matter.
+
+### Not in this step
+
+- **Step 7/8:** `backfill.py --live` and `poll.py --live` take the lock.
+  Step 7's §9 map replaces the union above with all its values filtered to
+  `scripts/`, plus a guard break: `with` removed from `backfill.py` → the
+  lock test fails (R1). `DESIGN.md` → Concurrency
+  amended in step 7.
+
+### Files touched
+
+`app/runlock.py` (new), `app/config.py`, `scripts/run_pass.py`,
+`scripts/undo_run.py`, `scripts/rehearse_undo.py`; `tests/test_runlock.py`
+(new), `tests/test_write_guard.py`, `tests/conftest.py`. This plan. Nothing
+in `data/`.
+
+### Design questions
+
+None open. H1 below departs from §5 and E11.
+
+### Decisions taken (plan review, 2026-11-29)
+
+| # | Reviewer | Finding | Outcome | Change |
+|---|---|---|---|---|
+| H1 | human | The holder text is cost with no protection; Azure replaces the lock anyway | accepted | No text in the file, no `holder` parameter; `Busy` points at `fuser`. Supersedes §5's holder write and E11 |
+| R1 | plan-reviewer | The lock test reads two lists `backfill.py` and `poll.py` never join | accepted | Test defined over every script allowed to call a writer; step 7's map feeds it, with its own guard break |
+| R2 | plan-reviewer | The guard test proves a mention, not the condition; `runlock` half fails on `from app.runlock import` | accepted | Checks `exclusive` only; limit stated; condition hand-broken at build |
+| R3 | plan-reviewer | Finding 6 is false: a forked child keeps the lock | accepted | Finding dropped |
+| R4 | plan-reviewer | `_run(args)` cannot carry `window`, `log_path`, `days_left` | accepted | `_run(args, ...)` takes what `main` resolved before the lock |
+| R5 | plan-reviewer | Holder text left on release names a dead process | rejected | Moot after H1: there is no text |
+| R6 | plan-reviewer | The size line understates the section | rejected | Rewrite after H1 re-sized it; nothing further |
+
+### Changed during build, 2026-11-29
+
+- R2's hand-break stubbed `_run`, `require_scopes` and `auth.status` and called `main()` under a held lock, instead of starting a second live run: nothing could reach Gmail.
+- `run_pass.py` was overwritten by a wrong restore during a hand-break and rebuilt from the inverted copy; its diff against HEAD was checked to be exactly the step's change.
+- After done: `exclusive` annotated `-> Generator[None]`, not `Iterator[None]`; typeshed deprecates the `Iterator` overload of `contextmanager` (Pylance).
+
+### Decisions taken (code review, 2026-11-29)
+
+| # | Reviewer | Finding | Outcome | Change |
+|---|---|---|---|---|
+| C1 | code-reviewer | The explicit `LOCK_UN` cannot be broken: closing the handle releases the lock | accepted, option (a) | `try/finally` and `LOCK_UN` dropped; the guard row becomes "handle not closed → the reacquire test fails" |
+| C2 | code-reviewer | R2's hand-break not recorded | accepted | It had run at build; re-run after C5 and recorded below, with a Changed during build line for the stubbed `_run` |
+| C3 | quality-reviewer | The `runlock` comment restates finding 5 | rejected | Kept as is |
+| C4 | quality-reviewer | Three blank lines before the lock guard test | accepted | One removed |
+| C5 | quality-reviewer | The conditional lock written three times | accepted | `runlock.held_if(take)`; the scripts drop `nullcontext`; the guard test checks `held_if`. Supersedes L2's per-script conditional |
+| C6 | guard | "Release skipped on an exception" breaks nothing | accepted | Covered by C1 |
+
+### Recorded when done
+
+- **Tests:** 846 pass, up from 840; ruff clean.
+- **Real-data check**, through `config.DATA_DIR`: `ext2/ext3`, `agent.lock`
+  absent, as expected.
+- **Guard breaks**, each restored with a clean `cmp`:
+  - `LOCK_NB` dropped: the suite hangs, killed by `timeout`;
+  - handle not closed (C1): 2 fail; `held_if` inverted: 2;
+  - `held_if` replaced by a no-op in `run_pass.py`, `undo_run.py`,
+    `rehearse_undo.py`: 1 each.
+- **R2 hand-break**, `_run` and auth stubbed, lock held: as built, each of
+  the three scripts refuses and exits 1; with its flag negated in
+  `held_if(...)`, each starts and exits 0 and the suite still passes 846.
+  The limit R2 names stands.

@@ -32,7 +32,17 @@ import argparse
 import sys
 import time
 
-from app import agent, auth, classifier, config, gmail_client, logbook, prefilter, undo
+from app import (
+    agent,
+    auth,
+    classifier,
+    config,
+    gmail_client,
+    logbook,
+    prefilter,
+    runlock,
+    undo,
+)
 from app.categories import REQUIRED_LABELS
 from app.logbook import Record
 
@@ -54,6 +64,15 @@ def main() -> int:
     auth.require_scopes(auth.MODIFY if args.live else auth.READONLY)
     days_left = auth.status().get("days_remaining")
 
+    try:
+        with runlock.held_if(args.live):
+            return _run(args, days_left)
+    except runlock.Busy as error:
+        print(f"Refusing --live: {error}")
+        return 1
+
+
+def _run(args: argparse.Namespace, days_left: int | None) -> int:
     # 3. Everything resolved once per run. label_ids fails closed.
     cfg = config.load()
     allowlist = prefilter.load_allowlist()

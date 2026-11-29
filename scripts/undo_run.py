@@ -40,7 +40,7 @@ from pathlib import Path
 
 from google.auth.exceptions import RefreshError
 
-from app import auth, config, gmail_client, logbook, undo
+from app import auth, config, gmail_client, logbook, runlock, undo
 from app.categories import REQUIRED_LABELS
 
 REPORT_DIR = config.DATA_DIR / "undo"
@@ -86,6 +86,15 @@ def main() -> int:
         auth.require_scopes(auth.MODIFY)
     else:
         auth.require_scopes(auth.READONLY)
+    try:
+        with runlock.held_if(args.apply):
+            return _run(args, window, log_path)
+    except runlock.Busy as error:
+        print(f"Refusing --apply: {error}")
+        return 1
+
+
+def _run(args: argparse.Namespace, window: undo.Window, log_path: Path) -> int:
     svc = gmail_client.service()
     ids_by_name = gmail_client.label_ids(svc, sorted(REQUIRED_LABELS))
 

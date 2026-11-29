@@ -32,7 +32,7 @@ import datetime as dt
 import sys
 from dataclasses import dataclass
 
-from app import auth, config, decision, gmail_client, logbook
+from app import auth, config, decision, gmail_client, logbook, runlock
 from app.categories import (
     AGENT_LABELS,
     ERROR,
@@ -134,6 +134,15 @@ def main() -> int:
     args = parser.parse_args()
 
     auth.require_scopes(auth.MODIFY if args.apply else auth.READONLY)
+    try:
+        with runlock.held_if(args.apply):
+            return _run(args)
+    except runlock.Busy as error:
+        print(f"Refusing --apply: {error}")
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     svc = gmail_client.service()
     ids_by_name = gmail_client.label_ids(svc, sorted(REQUIRED_LABELS))
     names_by_id = {label_id: name for name, label_id in ids_by_name.items()}

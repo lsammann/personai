@@ -481,6 +481,10 @@ ADR-0007 is written *before* this stage's plan. Then:
 ### S4 — Writes in the cloud
 Re-consent to `gmail.modify`, the deliberate step, as in Phase 3. Undo
 rehearsed against real mail from the cloud log before the first live run.
+**Open:** the Phase 4 file lock (`app/runlock.py`, A5) cannot see the cloud
+worker, and peek-lock locks one message, not the mailbox, so this stage must
+decide how a laptop `undo_run.py --apply` stops the worker re-classifying what
+it reverts (e.g. pause the consumer first).
 **Gate:** mirrors the Phase 3 gate. A live run, a review, and an undo of
 that run that restores the mailbox exactly.
 

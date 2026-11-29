@@ -18,6 +18,7 @@ CREDENTIALS_PATH = DATA_DIR / "credentials.json"
 TOKEN_PATH = DATA_DIR / "token.json"
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "classifications.jsonl"
+LOCK_PATH = DATA_DIR / "agent.lock"
 
 # Committed, not in data/: the promotional-domain allowlist is tuning data
 # rather than a secret, so versioning it makes every change a reviewable diff
