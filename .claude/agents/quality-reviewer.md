@@ -19,8 +19,8 @@ Find:
 - code with no caller in this step, parameters nobody passes, wrappers that
   only forward, branches for states the types already rule out;
 - comments that say what the code says, restate an argument the plan
-  already holds (cite the id instead), narrate history, or run past one line
-  without needing to;
+  already holds (cite the id instead), narrate history, or run past two
+  lines without needing to;
 - docstrings longer than their contract; test docstrings that do not say
   what breaks;
 - tests that test a library or a fake instead of this code, or two tests

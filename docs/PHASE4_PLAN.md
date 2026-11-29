@@ -837,8 +837,8 @@ visible is found archived:
 
 ## Build order
 
-**Current step: 4, `agent`.** Steps 1 and 2 done 2026-11-24, step 3
-2026-11-25.
+**Current step: 5, `runlock`.** Steps 1 and 2 done 2026-11-24, step 3
+2026-11-25, step 4 2026-11-29.
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
@@ -868,6 +868,10 @@ visible is found archived:
      category. All 524 rows in the real log still load, with
      `skipped == 0`.
 4. **`agent` (§2, §3):**
+   - **Done 2026-11-29** (Step 4 implementation). `Unavailable` and the
+     fault table, the reordered seam, `dead_letter`, `reconcile_needs_review`
+     and `REFILED_QUERY`; every label change goes through `agent._modify`,
+     which owns the dry run. Reconciliation skips a 400 like a 404 (C1).
    - `Unavailable` and the fault classification;
    - `error ⇒ fault` as a write-time check in `logbook.append` (step 3 Q1);
    - the reordered `classify_and_label`, with the `extract` catch around the
@@ -884,7 +888,12 @@ visible is found archived:
    - `app/runprint.py`, moved from `run_pass.py`;
    - `scripts/backfill.py`;
    - the guard map;
-   - `review_run.py` / `review.py` for Phase 4 runs.
+   - `review_run.py` / `review.py` for Phase 4 runs;
+   - **one place that decides whose fault an error is** (step 4 code
+     review): a `fault_of(error)` beside a context manager for "`Forbidden`
+     escapes, the rest become `Unavailable`", replacing the per-site
+     `except` ladders in `agent.py`. Behaviour unchanged, §2's table the
+     test.
 
    `DESIGN.md` → Backfill and Concurrency amended.
 8. **The poller (§4, §7):** `runner.poll`, `runner.double_filed` and
@@ -1555,3 +1564,379 @@ narrowing the rule. `row()` takes `category=Category.RECEIPTS` and passes
   only were printed. Nothing in `data/` was written.
 
 Built 2026-11-25 and left uncommitted for the human.
+
+---
+
+## Step 4 implementation
+
+**Status: AGREED 2026-11-29.** Drafted 2026-11-25, trimmed to Plan style
+2026-11-29.
+Covers §2 and §3, and what step 3 handed on (Q1, findings 3 and 7). Runs
+about 260 lines against an app/ diff of about 200, most of it `agent.py`:
+the fault table and two new writers each need a test list. Plan review
+2026-11-29: R1-R8 accepted; Q1 and Q2 as recommended.
+
+### What reading the code turned up
+
+1. **§3's order breaks the seam's contract.** With the terminal check after
+   `parse_message`, a dead-lettered poison message that is delivered again
+   writes a fresh `extract:` row and is counted again, instead of returning
+   `None` (Q1).
+2. **`classifier.classify` holds three things** (`classifier.py:501-541`):
+   `build_user_message` is content; `system_prompt` is configuration, whose
+   `KeyError` means a bad `prompt_id` and inside the A10 catch would
+   dead-letter every message; the HTTP call is I/O. The catch wraps
+   `build_user_message` only.
+3. **`run_pass.py` would print a traceback after its summary** on
+   `Unavailable`: its loop has `finally` and no `except`
+   (`run_pass.py:83-95`). §2 says it "prints its summary and stops".
+4. **§3's `reconcile_needs_review` has no `run_kind`**, which `Record`
+   requires, and its `history` callable has one possible value,
+   `logbook.read_all`.
+5. **A correction built from `labels_of` has no sender, subject, received or
+   thread.** Its original model row has them.
+6. **`labelIds` is read inline three times** (`gmail_client.py:497, 526,
+   608`); Q1's check on the raw response would be a fourth.
+7. **`append`'s `error ⇒ fault` check breaks only rows this diff changes:**
+   the agent's three failure paths, the pinned
+   `test_a_failure_without_a_fault_can_still_be_written`
+   (`test_logbook.py:522`) and `test_a_failure_before_routing_has_no_source`
+   (`:258`, R4). `rehearse_undo.py` writes successes only, and
+   the `test_review` and `test_undo` fixtures never append.
+8. **The nine `Agent/` labels exist, but no message carries one** after
+   Phase 3's undo, so `REFILED_QUERY` finds nothing yet. Its `OR` is
+   checked below with a stand-in.
+9. **`FakeMessages` cannot hold per-id state** (`tests/fakes.py:40-50`):
+   `get` returns one message for every id and `modify` changes nothing, so
+   the processed-twice and reconciliation tests need a new fake (R8).
+10. **A fetch 400 would block every cycle at the limit** (R3): `labels_of`
+    is the same `messages.get` and returns 400 again.
+
+### Read-only check: `REFILED_QUERY`'s syntax
+
+Expected, written before running: Gmail accepts `REFILED_QUERY` and counts
+0. The same shape with real mail, `label:"INBOX" (label:"STARRED" OR <the
+six category terms>)`, counts the same as `label:"INBOX" label:"STARRED"`.
+**Stops the step if** Gmail rejects either query, or those two counts
+differ, which would mean a quoted `OR` group does not group.
+
+Result, 2026-11-29, through `gmail_client.count`, counts only: both
+accepted; parenthesised `REFILED_QUERY` 0, `label:"Agent/Needs Review"` 0,
+grouped 20, plain 20. That showed only that quoting parses inside a group.
+Re-run in `undo.SWEEP_QUERY`'s `{}` form after R6: `REFILED_QUERY` 0,
+grouped 20, and `{label:"INBOX" label:"STARRED"}` 18,827 = INBOX 18,822 +
+STARRED 25 − both 20, so `{}` over quoted labels is `OR`. The step
+proceeds.
+
+### `app/gmail_client.py`
+
+- `MISSING_INTERNAL_DATE`, returned by `_internal_date`, so the agent maps
+  that fallback to `None` by name (step 3 Q4).
+- `response_labels(response) -> tuple[str, ...]` replaces the three inline
+  reads (finding 6).
+- `parse_message`'s "Until Phase 4 step 4" paragraph goes.
+
+### `app/classifier.py`
+
+- `classify_user_message(user_message: str, *, model, prompt_id, order,
+  url, timeout) -> Interpretation`: today's `classify` from the payload on,
+  same defaults.
+- `classify` returns `classify_user_message(build_user_message(...), ...)`.
+  Its callers (`preflight`, `evalrun`, `smoke_classify`) are unchanged.
+
+### `app/logbook.py`
+
+`append` raises `ValueError` when `error` is set and `fault` is not. Not a
+validator, so `read_all` still accepts old rows (step 3 Q1). `_consistent`'s
+docstring loses its step 4 forecast. Step 3's R3 rule drops its `error is
+None` exemption for `correction`, so a correction always carries its
+category (R7, T9).
+
+### `app/agent.py` — 4a, the seam
+
+```python
+class Unavailable(Exception):
+    """Infrastructure failed after its retries; never counts toward dead-lettering (A7)."""
+    def __init__(self, message: str, record: Record | None): ...  # R1
+
+MESSAGE_FAULT_STATUSES = frozenset({400, 404})   # §2
+```
+
+`classify_and_label`'s signature is unchanged; its docstring states §3's
+seam contract, including `Unavailable`.
+
+| # | Step | On failure | `fault` |
+|---|---|---|---|
+| 1 | `fetch_raw` | `fetch:` row, `source=None` | message if the status is in `MESSAGE_FAULT_STATUSES`, else infrastructure |
+| 2 | terminal check on `response_labels(raw)` (Q1) | `None`, no row | — |
+| 3 | `parse_message`, inside `except Exception` | `extract:` row, `source=None`, `prior_labels`, traceback in `note` | message |
+| 4 | route: reply rule, allowlist, model | — | — |
+| 5 | model route: `build_user_message`, inside `except Exception` | `extract:` row, `source="model"`, traceback in `note` | message |
+| 6 | `_classify(user_message, cfg, notes)` | `NoCategoryLetter`: `classify:` row | message |
+|   |  | `OllamaError` after five tries: `classify:` row | infrastructure |
+| 7 | decide, `effective_change`, `modify_labels` | `modify:` row, intended change in `note` | infrastructure |
+
+`Forbidden` and `NotAuthenticated` still propagate uncaught.
+`_failed(row, stage, error, fault, notes) -> Record` appends every failure
+row and raises `Unavailable(record=row)` after an infrastructure one; the
+Q2 paths raise it with `record=None` (R1). From step 3 on,
+every row carries `sender`, `subject`, `received` (`None` at
+`MISSING_INTERNAL_DATE`) and `thread_id` (`None` for `""`).
+
+**`scripts/run_pass.py`** catches `agent.Unavailable`, tallies and prints
+its `record` like any row, prints `stopped, infrastructure unavailable:
+<error>` and returns 1; the summary still prints from `finally` (finding 3,
+R1).
+
+### `app/categories.py` — 4b
+
+```python
+REFILED_QUERY = (f"{label_term(NEEDS_REVIEW)} "
+                 f"{{{' '.join(label_term(label_for(c)) for c in Category)}}}")
+```
+
+The `{}` form `undo.SWEEP_QUERY` already uses (R6).
+
+### `app/agent.py` — 4b, two more writers
+
+The terminal check and the `REQUIRED_LABELS` check become `_terminal` and
+`_names_by_id`, now that each has a second caller.
+
+`dead_letter(svc, message_id, reason, *, ids_by_name, run_id, run_kind,
+dry_run) -> Record | None`, as §3:
+1. `labels_of`: a status in `MESSAGE_FAULT_STATUSES` propagates as the
+   `GmailApiError`, no row, for step 7's `drain` to print (R2, R3);
+   `Forbidden` propagates; any other `GmailApiError` → `Unavailable`, no
+   row.
+2. Terminal → `None`.
+3. `effective_change(decide_dead_letter(), ...)`: exactly `+Agent/Error`.
+4. Live: one modify. A `GmailApiError` → `Unavailable`, no row (Q2).
+5. Row: `source="dead_letter"`, `note=reason`, `prior_labels`,
+   `labels_after`.
+
+`reconcile_needs_review(svc, *, ids_by_name, run_id, dry_run) ->
+tuple[list[Record], list[str]]`, the rows written and the ambiguous ids:
+1. `search_ids(REFILED_QUERY)`. No hits → `([], [])`, log unread.
+2. Else `logbook.read_all()` once. A message's original is its newest live
+   `model` row that added `Needs Review` (T6).
+3. Per hit, `labels_of`:
+   - 404, `Needs Review` already gone, or no category label: skip;
+   - two or more category labels: ambiguous, no write, no row;
+   - exactly one: live, one modify removing only `Needs Review`; then a row
+     with `source="correction"`, `run_kind="poll"`, the human's `category`,
+     `original_*` and sender, subject, received, thread from the original,
+     `action.remove=(NEEDS_REVIEW,)`, `prior_labels`, `labels_after`. With
+     no original: `original_*` `None`, `note="no model row found"`.
+4. Any other `GmailApiError` → `Unavailable`; rows already written stay.
+
+### Guards to break
+
+- The `extract` catch widened to the whole function → the bug test fails.
+- The terminal check moved after `parse_message` → the unparseable-terminal
+  test fails.
+- `_failed` not raising, or `MESSAGE_FAULT_STATUSES` gaining 429 → the fault
+  table fails; `Unavailable` raised without its row → the `record` assertion
+  fails (R1).
+- `dead_letter` mapping a 400 to `Unavailable` → its 400 test fails (R3).
+- The correction exemption restored → the refused-correction test fails
+  (R7).
+- `append`'s check removed → the refused-failure test fails.
+- `classify_user_message` named outside `classifier`/`agent` → the guard
+  test fails.
+- Reconciliation's modify removing more than `Needs Review`, or the log read
+  on no hits → their tests fail.
+
+### Tests
+
+**4a, `test_agent`:**
+- **A parametrised fault table**, each case checking stage, `fault`,
+  whether `Unavailable` is raised, and the row on disk:
+  - fetch 404 and 400 → message; fetch 500, 429, 409 and `status=None` →
+    infrastructure (replaces the interim transport test), each
+    `Unavailable` carrying the row on disk as `record` (R1);
+  - a payload with no `"id"` → `extract`, message, `source=None`,
+    `prior_labels` set;
+  - `build_user_message` raising → `extract`, `source="model"`;
+  - `NoCategoryLetter` → message; `OllamaError` ×5 → infrastructure, with
+    the retries note;
+  - modify 500 and 400 → infrastructure, with the intended-change note.
+- A `Processed` or `Error` message with an unparseable payload → `None`, no
+  row (Q1).
+- The model receives exactly `build_user_message`'s output. `run()`
+  patches `classifier.classify_user_message`, and
+  `test_a_model_row_records_its_parameters` loses its `args` and
+  `body_chars` assertions, which this test replaces (R5).
+- `received` and `thread_id` set; both `None` when the payload lacks them.
+- **Processed twice:** the new mailbox fake, whose `modify` updates the
+  message. Two calls: one classify, one modify, one row; the second returns
+  `None`.
+- The halt test and the bug test run unchanged.
+
+**4a, elsewhere:**
+- `test_logbook`: the pinned step 3 test becomes
+  `test_append_refuses_a_failure_without_a_fault`, asserting the file is
+  not created; `test_failure_row_carries_an_error_and_no_labels` and
+  `test_a_failure_before_routing_has_no_source` gain `fault=` (R4);
+  `test_a_failed_correction_may_lack_a_category` becomes a test that `Record`
+  refuses that row (R7).
+- `tests/fakes.py`: a per-id mailbox fake, whose `modify` updates the
+  message and which can fail on a named id (R8). The 21 existing uses of
+  `FakeMessages` stay unchanged.
+- `test_classifier`: `classify_user_message` sends its argument verbatim.
+- `test_write_guard`: only `classifier.py` and `agent.py` name
+  `classify_user_message` (T2).
+
+**4b, `test_agent`:**
+- `dead_letter`: live, a `minimal` get and a modify adding only `Error`'s
+  id; dry, no modify and no `labels_after`; terminal → `None`; `labels_of`
+  404 and 400 → that `GmailApiError`, no modify, no row (R2, R3);
+  `labels_of` 500 or the modify failing → `Unavailable` with `record=None`,
+  no row; `Forbidden` propagates.
+- `reconcile_needs_review`: no hits, log unread; the query sent is
+  `REFILED_QUERY`; one re-file, the modify body and the full row; the
+  original is the newest live NR row (dry, failed and confident rows
+  ignored); no original, the note; ambiguous and changed-since-search,
+  skipped; a failure partway, `Unavailable` with earlier rows kept; dry run.
+
+**4b, `test_categories`:** `REFILED_QUERY`'s terms.
+
+### Defaults taken
+
+- **T1** Built and reviewed as 4a then 4b: 4b raises 4a's `Unavailable`,
+  and nothing calls 4b before steps 7-8.
+- **T2** The classifier splits as `classify_user_message(str)`, with a guard
+  test keeping `build_user_message` the only way to build model input;
+  rejected: building the prompt twice, a `Prompt` type.
+- **T3** `reconcile_needs_review` takes no `history` and no `run_kind`
+  (finding 4): its rows are `poll` (A6).
+- **T4** `agent.py` keeps no `print`: reconciliation returns ambiguous ids,
+  and a 404 or 400 in `dead_letter` propagates; §3's "printed" (E13) is
+  `drain`'s, in step 7 (R2).
+- **T5** A correction copies sender, subject, received and thread from its
+  original (finding 5).
+- **T6** §3's "newest applied model row" is read as the newest live `model`
+  row that added `Needs Review`: a dry or confident row is not what the
+  human overrode.
+- **T7** `run_pass.py` catches `Unavailable` (finding 3), a file the Build
+  order does not list.
+- **T8** A dry reconciliation writes its row and makes no modify, like every
+  writer.
+- **T9** A correction always carries its category, failed or not: Q2 means
+  nothing writes a failed one (R7).
+
+### Not in this step
+
+- **Step 7:** `drain`, the counts, the breaker, `RunTally` reading
+  dead-letter rows, the guard map. `drain` must dead-letter at `>=` the
+  limit, so a dead-letter that raised `Unavailable` retries on the next
+  failure (Q2); it tallies `Unavailable.record` (R1) and catches and prints
+  `dead_letter`'s 404 and 400 (R2, R3). A message that 400s keeps one
+  counted failure row a cycle but no longer ends the cycle.
+- **Step 8:** `poll` catching reconciliation's `Unavailable`; a dry-run
+  poller, which applies no `Processed` and so re-rows the same 50 messages
+  and re-files every cycle.
+- **Step 6:** undo skipping corrections. No live reconciliation runs
+  before step 8.
+
+### Files touched
+
+- **4a:** `app/agent.py`, `app/classifier.py`, `app/gmail_client.py`,
+  `app/logbook.py`, `scripts/run_pass.py`; `tests/fakes.py` (R8),
+  `tests/test_agent.py`, `tests/test_classifier.py`,
+  `tests/test_logbook.py`, `tests/test_write_guard.py`. `run_pass.py` has
+  no test file, so its change is checked by hand.
+- **4b:** `app/agent.py`, `app/categories.py`; `tests/test_agent.py`,
+  `tests/test_categories.py`.
+- This plan. Nothing in `data/`.
+
+### Design questions
+
+- **Q1 — The terminal check runs before `parse_message`, on the raw
+  labels.** Departs from §3's agreed order, and changes what the log holds
+  for a redelivered dead-lettered message. **Agreed 2026-11-29: yes**
+  (finding 1).
+  Terminal messages are then never parsed, and the seam's `None` holds even
+  for one that cannot be. Rejected: §3's order, which writes a fresh
+  `extract:` row and re-counts every redelivered poison message.
+  **Would change if:** the check needed anything `parse_message` derives;
+  today it reads only `labelIds`.
+- **Q2 — A failed dead-letter or reconciliation writes no row** (step 3
+  finding 7). **Agreed 2026-11-29: no row.** The Gmail error raises `Unavailable`,
+  and both retry on their own: the message stays at the limit, the re-file
+  stays in the query. A modify that landed but lost its response leaves
+  `Agent/Error` with no row, which undo's sweep reports as an orphan, or an
+  unrecorded correction, which A6 says can be rebuilt. Rejected: a failure
+  row with `source="dead_letter"` (E9 counts after the newest `dead_letter`
+  row, so a failed one would reset the count with `Agent/Error` never
+  applied, and "a dead_letter row carries no error" would have to go);
+  `source=None` with a `dead_letter:` prefix (telling which write failed
+  means parsing `error`, which A7 avoids). Nothing then writes a failed
+  correction, so step 3's allowance for one goes (R7, T9).
+  **Would change if:** a report or count had to see failed dead-letters;
+  step 7's tally reads only return values.
+
+### Decisions taken (plan review, 2026-11-29)
+
+| # | Reviewer | Finding | Outcome | Change |
+|---|---|---|---|---|
+| R1 | plan-reviewer | `Unavailable` carries no row, so the run's ending failure misses the tally | accepted | `Unavailable.record`, `None` on the Q2 paths; `run_pass.py` tallies it |
+| R2 | plan-reviewer | `dead_letter` returns `None` for both gone and terminal | accepted, other fix | The 404 propagates; `drain` prints it in step 7; T4 amended |
+| R3 | plan-reviewer | A fetch 400 at the limit raises `Unavailable` every cycle | accepted | Every `MESSAGE_FAULT_STATUSES` status propagates like the 404 |
+| R4 | plan-reviewer | `test_a_failure_before_routing_has_no_source` breaks under `append`'s check | accepted | Gains `fault=`; finding 7 extended |
+| R5 | plan-reviewer | `run()` patches `classify`; one test asserts the old arguments | accepted | `run()` patches `classify_user_message`; assertions moved |
+| R6 | plan-reviewer | `REFILED_QUERY` invents `( OR )` where `{}` is proven | accepted | `{}` form; check re-run, `OR` shown by counts |
+| R7 | plan-reviewer | A test and an allowance for a correction shape nothing writes | accepted | R3 exemption dropped for corrections; test inverted (T9) |
+| R8 | plan-reviewer | `FakeMessages` cannot express per-id state | accepted | Mailbox fake in `tests/fakes.py`, listed under 4a |
+
+
+### Changed during build, 2026-11-29
+
+- Built 4a and 4b in one diff, reviewed together (T1 said two passes): nothing calls 4b, and splitting the review would have meant two snapshots of one file.
+- `_modify`: a third helper, not in the plan. Its final shape came from review (C5, H1).
+- `row` starts with `source=None`, so the fetch and first `extract` failures need no override.
+- Reconciliation's `search_ids` failing → `Unavailable`; `Forbidden` propagates from both new writers (§2).
+- Both A10 catches carry `# noqa: BLE001 - A10`, as `message_body.py` does.
+- R7's refused failed correction is a case (`failed-correction`) of `test_a_successful_row_without_a_category_is_refused`, not its own test.
+- `test_a_modify_failure_is_a_failure_row_noting_the_intended_change` became `test_a_modify_failure_notes_the_intended_change`; the fault table took its row assertions.
+- app/ diff is 365 lines against the estimated ~200: `agent.py` alone is 285, mostly the two writers' docstrings and error mapping.
+
+### Decisions taken (code review, 2026-11-29)
+
+| # | Reviewer | Finding | Outcome | Change |
+|---|---|---|---|---|
+| C1 | code-reviewer | One re-file that 400s on `labels_of` raises `Unavailable` every cycle, stalling the poller | accepted, other fix | Reconciliation skips every `MESSAGE_FAULT_STATUSES` status per message, like the 404; return contract unchanged |
+| C2 | code-reviewer | `dead_letter` and `reconcile_needs_review` are on no guard list | deferred to step 7 | §9's guard map lists both under `app/runner.py` |
+| C3 | code-reviewer | `r.error is None` in `originals` cannot fire; the test's failed row tests nothing | accepted | Condition and fixture row dropped |
+| C4 | quality-reviewer | id→name comprehension written three times | accepted | `_prior_names` |
+| C5 | quality-reviewer | `_modify` repeats `classify_and_label`'s inline modify | accepted, option (a) | `_modify` is dry run + names→ids + the call, no error handling; all three writers call it and map errors themselves. Chosen (b) first, reversed once H1 made the split pointless |
+| C6 | quality-reviewer | Same as C3 | accepted | Covered by C3 |
+| C7 | quality-reviewer | Comments over one line restating their plan ids | accepted, narrowed | CLAUDE.md and the quality-reviewer brief now prefer one or two lines; only the three-line `REFILED_QUERY` comment was cut. The `test_undo` item was withdrawn (step 3's diff) |
+| C8 | quality-reviewer | A fetch-failure test's docstring describes assertions it no longer makes | accepted | Renamed `test_a_fetch_failure_neither_classifies_nor_modifies` |
+| C9 | quality-reviewer | The `REFILED_QUERY` test rebuilds the query the way the code does | accepted | Asserts the literal string |
+| C10 | quality-reviewer | Two-line test docstrings | accepted, narrowed | Cut to one line; "every test needs a docstring" half withdrawn |
+| C11 | quality-reviewer | `classify_user_message` docstring restates A10 | accepted | One line |
+| C12 | quality-reviewer | Bare `(Q3)` reads as step 4's | accepted | `Phase 3 step 7 Q3` |
+| H1 | human | The dry-run check is repeated at every write call site | accepted | Moved into `_modify`, so no writer can modify without passing `dry_run` |
+| H2 | human | Fault classification is spread across six `except` ladders | deferred to step 7 | `fault_of` plus a context manager, added to step 7 in the Build order |
+| H3 | human | The writers mix ids and names for a message's current labels | accepted | Each writer reads `prior` and `prior_names` once; `_terminal` takes names; `prior_labels` joins the row straight after the terminal check |
+| H4 | human | Extract `_from_original` from the reconcile loop | rejected | Adds lines and no logic |
+
+T1 (build and review 4a, then 4b) was not followed: both were built and reviewed as one diff, and the human proceeded on it.
+
+### Recorded when done
+
+- **Tests:** 840 pass, up from 798; ruff clean.
+- **Real-data check**, through the built `REFILED_QUERY`, counts only:
+  `REFILED_QUERY` 0, grouped 20, plain 20, as expected.
+- **Guard breaks**, each restored with a clean `cmp`:
+  - `extract` catch widened over the model call: 1 fails;
+  - terminal check after `parse_message`: 2;
+  - `_failed` not raising: 9; `MESSAGE_FAULT_STATUSES` with 429: 1;
+    `Unavailable` without its row: 9;
+  - `dead_letter` mapping a 400 to `Unavailable`: 1;
+  - correction exemption restored: 1; `append`'s check removed: 1;
+  - `classify_user_message` named in `evalrun.py`: 1;
+  - reconciliation removing INBOX too: 1; reading the log on no hits: 1.
+- **After review:** reconciliation back to `== 404`: 1 (C1); `_modify`'s
+  dry-run check removed: 10 (H1); `_terminal` always False: 7, terminal
+  check after parse: 2, `prior_labels` set after parse: 1 (H3).

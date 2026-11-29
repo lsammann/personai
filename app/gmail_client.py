@@ -243,6 +243,11 @@ class MissingLabels(GmailError):
         )
 
 
+# `_internal_date`'s answer when Gmail sent none, named so a caller can tell
+# it from a real date (Phase 4 step 3 Q4).
+MISSING_INTERNAL_DATE = dt.datetime.fromtimestamp(0, dt.UTC)
+
+
 @dataclass(frozen=True)
 class Message:
     """One fetched message. Both text parts, no preference expressed.
@@ -479,10 +484,6 @@ def parse_message(response: dict) -> Message:
     The id is read strictly: a response without one is malformed, and a
     `Message` whose id was made up is the one a modify would then be sent to
     (step 2 Q2). Every other field stays tolerant, as it always was.
-
-    Until Phase 4 step 4, that `KeyError` propagates like any unexpected
-    exception and halts the run. From step 4 the agent catches exceptions
-    from this function as that message's `extract:` failure (A10).
     """
     payload = response.get("payload", {})
     parts = collect_text_parts(payload)
@@ -494,8 +495,13 @@ def parse_message(response: dict) -> Message:
         internal_date=_internal_date(response),
         text_plain=parts.get("text/plain", ""),
         text_html=parts.get("text/html", ""),
-        label_ids=tuple(response.get("labelIds", []) or ()),
+        label_ids=response_labels(response),
     )
+
+
+def response_labels(response: dict) -> tuple[str, ...]:
+    """The label ids in a `messages.get` or `messages.modify` response."""
+    return tuple(response.get("labelIds", []) or ())
 
 
 def fetch(svc, message_id: str) -> Message:
@@ -520,10 +526,9 @@ def labels_of(svc, message_id: str) -> tuple[str, ...]:
     dead-lettering, Needs Review reconciliation and undo (Phase 4 plan, §1).
     Undo at backfill scale reads about 12,000 of these a night.
     """
-    response = _execute(
+    return response_labels(_execute(
         svc.users().messages().get(userId="me", id=message_id, format="minimal")
-    )
-    return tuple(response.get("labelIds", []) or ())
+    ))
 
 
 def all_labels(svc) -> dict[str, str]:
@@ -605,7 +610,7 @@ def modify_labels(
             body={"addLabelIds": sorted(add), "removeLabelIds": sorted(remove)},
         )
     )
-    return tuple(response.get("labelIds", []) or ())
+    return response_labels(response)
 
 
 def _label_id_set(ids: Collection[str], name: str) -> set[str]:
@@ -738,5 +743,5 @@ def _internal_date(message: dict) -> dt.datetime:
     """
     raw = message.get("internalDate")
     if raw is None:
-        return dt.datetime.fromtimestamp(0, dt.UTC)
+        return MISSING_INTERNAL_DATE
     return dt.datetime.fromtimestamp(int(raw) / 1000, dt.UTC)

@@ -32,10 +32,15 @@ def ids(*names):
 
 
 def row(*, at="2026-11-03T14:00Z", add=(), remove=(), prior=(INBOX, "UNREAD"),
-        after=None, message_id="m1", dry_run=False, error=None):
+        after=None, message_id="m1", dry_run=False, error=None,
+        category=Category.RECEIPTS):
+    # Undo never reads `category`, but a successful model row always has one
+    # (logbook's rule, Phase 4 step 3 R3), and a failure never does.
     return Record(
         timestamp=dt.datetime.fromisoformat(at), run_id="r", run_kind="manual",
-        message_id=message_id, source="model", action=Action(add=add, remove=remove),
+        message_id=message_id, source="model",
+        category=None if error else category,
+        action=Action(add=add, remove=remove),
         prior_labels=prior, labels_after=after, dry_run=dry_run, error=error,
     )
 

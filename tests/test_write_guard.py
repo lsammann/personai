@@ -337,6 +337,15 @@ def test_only_allowed_callers_refer_to_classify_and_label():
     )
 
 
+def test_only_the_agent_sends_a_prebuilt_message_to_the_model():
+    """T2: another caller could reach the model with a body it picked itself."""
+    referring = {
+        name for name, tree in _scanned_files()
+        if refers_to(tree, "classify_user_message")
+    }
+    assert referring == {"app/classifier.py", AGENT}
+
+
 def test_every_listed_agent_caller_exists_and_calls_it():
     for path in CLASSIFY_AND_LABEL_CALLERS:
         source = ROOT / path

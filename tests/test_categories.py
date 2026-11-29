@@ -44,6 +44,15 @@ def test_multi_word_labels_survive_the_query_builder():
     assert cat.label_for(Category.TO_ACTION) == "Agent/To Action"
 
 
+def test_the_refiled_query_is_needs_review_and_any_one_category():
+    """A category missing from the `{}` group would keep its re-files in Needs Review."""
+    assert cat.REFILED_QUERY == (
+        'label:"Agent/Needs Review" {label:"Agent/To Action" label:"Agent/Receipts" '
+        'label:"Agent/Bookings" label:"Agent/Updates" label:"Agent/Promotions" '
+        'label:"Agent/Personal"}'
+    )
+
+
 def test_operational_labels_are_not_categories():
     """The model must be structurally unable to emit these."""
     values = {c.value for c in Category}

@@ -3,24 +3,27 @@
 Gmail is faked at the service level (`tests/fakes.py`), so the real
 `gmail_client.fetch` parsing and the real `modify_labels` checks run - a test
 where the agent passed label names instead of ids would fail on
-`modify_labels`' own refusal (step 7 decision Q9). The classifier is
-monkeypatched; model quality is the eval set's question, not this file's.
+`modify_labels`' own refusal (step 7 decision Q9). The classifier's Ollama
+half is monkeypatched; model quality is the eval set's question, not this
+file's.
 """
 
 from __future__ import annotations
 
 import base64
+import datetime as dt
 
 import pytest
 from google.auth.exceptions import RefreshError
 
 from app import agent, classifier, gmail_client, logbook
-from app.agent import classify_and_label
+from app.agent import Unavailable, classify_and_label
 from app.categories import (
     ERROR,
     INBOX,
     NEEDS_REVIEW,
     PROCESSED,
+    REFILED_QUERY,
     REQUIRED_LABELS,
     Category,
     argmax,
@@ -29,7 +32,8 @@ from app.categories import (
 from app.classifier import Interpretation, NoCategoryLetter, OllamaError
 from app.config import Config
 from app.gmail_client import Forbidden, NotAuthenticated
-from tests.fakes import FakeMessages, FakeService, FlakyRequest, http_error
+from app.logbook import Action, Record
+from tests.fakes import FakeMailbox, FakeMessages, FakeService, FlakyRequest, http_error
 
 # name -> id, the shape label_ids() returns. INBOX is its own id, as in Gmail.
 IDS = {
@@ -109,7 +113,7 @@ def run(monkeypatch, *, message=None, classify=None, dry_run=False,
         get_request=None, modify_request=None, ids_by_name=IDS):
     """One classify_and_label call. Returns (row, messages fake, classify fake)."""
     fake = classify or FakeClassify(interpretation(distribution(Category.RECEIPTS, 0.95)))
-    monkeypatch.setattr(classifier, "classify", fake)
+    monkeypatch.setattr(classifier, "classify_user_message", fake)
     messages = FakeMessages(
         message=message or payload(), get_request=get_request, modify_request=modify_request,
     )
@@ -231,8 +235,7 @@ def test_a_model_row_records_its_parameters(monkeypatch):
     assert row.distribution == RECEIPTS_95 and row.retained_mass == 0.97
     assert row.category is Category.RECEIPTS and row.confidence == 0.95
     call = classify.calls[0]
-    assert call["args"][:2] == (SHOP, "Your order")
-    assert call["model"] == cfg.ollama_model and call["body_chars"] == cfg.body_chars
+    assert call["model"] == cfg.ollama_model
     assert call["prompt_id"] == classifier.DEFAULT_PROMPT_ID
     assert call["timeout"] == agent.CLASSIFY_TIMEOUT
 
@@ -273,25 +276,92 @@ def test_a_message_in_a_terminal_state_is_left_alone(monkeypatch, label):
     assert logged() == []
 
 
-# --- failures: no labels, a row with an error ---------------------------------------
+# --- failures: no labels, a row with an error and its fault (§2) ---------------
 
 
-def test_no_category_letter_is_not_retried(monkeypatch, slept):
-    row, messages, classify = run(monkeypatch, classify=FakeClassify(NoCategoryLetter("prose")))
-    assert len(classify.calls) == 1 and slept == []
-    assert row.error.startswith("classify: NoCategoryLetter")
-    assert row.action == logbook.Action() and messages.modify_calls == []
-    assert row.source == "model" and row.category is None
+def _fetch(status):
+    return {"get_request": FlakyRequest(http_error(status, "x"), failures=99)}
+
+
+def _fetch_dropped():
+    return {"get_request": FlakyRequest(TimeoutError("timed out"), failures=99)}
+
+
+def _modify(status):
+    return {"modify_request": FlakyRequest(http_error(status, "x"), failures=99)}
+
+
+def _no_id():
+    message = payload()
+    del message["id"]
+    return {"message": message}
+
+
+def _build_raises(monkeypatch):
+    def broken(*args, **kwargs):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")
+    monkeypatch.setattr(classifier, "build_user_message", broken)
+    return {}
+
+
+FAULT_TABLE = {
+    # name: (run() arguments, stage, fault, source, prior_labels set)
+    "fetch 404": (lambda mp: _fetch(404), "fetch", "message", None, False),
+    "fetch 400": (lambda mp: _fetch(400), "fetch", "message", None, False),
+    "fetch 500": (lambda mp: _fetch(500), "fetch", "infrastructure", None, False),
+    "fetch 429": (lambda mp: _fetch(429), "fetch", "infrastructure", None, False),
+    "fetch 409": (lambda mp: _fetch(409), "fetch", "infrastructure", None, False),
+    "fetch dropped": (lambda mp: _fetch_dropped(), "fetch", "infrastructure", None, False),
+    "no id": (lambda mp: _no_id(), "extract", "message", None, True),
+    "build raises": (_build_raises, "extract", "message", "model", True),
+    "no letter": (lambda mp: {"classify": FakeClassify(NoCategoryLetter("prose"))},
+                  "classify", "message", "model", True),
+    "ollama down": (lambda mp: {"classify": FakeClassify(OllamaError("refused"))},
+                    "classify", "infrastructure", "model", True),
+    "modify 500": (lambda mp: _modify(500), "modify", "infrastructure", "model", True),
+    "modify 400": (lambda mp: _modify(400), "modify", "infrastructure", "model", True),
+}
+
+
+@pytest.mark.parametrize("case", FAULT_TABLE, ids=list(FAULT_TABLE))
+def test_each_failure_has_its_stage_and_fault(monkeypatch, slept, case):
+    """A status or stage on the wrong side dead-letters on an outage or retries poison forever."""
+    arguments, stage, fault, source, has_prior = FAULT_TABLE[case]
+    kwargs = arguments(monkeypatch)
+    if fault == "infrastructure":
+        with pytest.raises(Unavailable) as raised:
+            run(monkeypatch, **kwargs)
+        row = raised.value.record
+        assert str(raised.value) == row.error
+    else:
+        row, _, _ = run(monkeypatch, **kwargs)
+
+    assert row.error.startswith(f"{stage}: ")
+    assert row.fault == fault and row.source == source
+    assert (row.prior_labels is not None) == has_prior
+    assert row.action == Action() and row.labels_after is None
+    assert row.category is None and row.distribution == {}
     assert logged() == [row]
 
 
+def test_an_extract_failure_records_the_traceback(monkeypatch):
+    row, _, _ = run(monkeypatch, **_no_id())
+    assert row.error == "extract: KeyError: 'id'"
+    assert "Traceback" in row.note and "parse_message" in row.note
+
+
+def test_no_category_letter_is_not_retried(monkeypatch, slept):
+    _, _, classify = run(monkeypatch, classify=FakeClassify(NoCategoryLetter("prose")))
+    assert len(classify.calls) == 1 and slept == []
+
+
 def test_ollama_error_is_tried_five_times_with_the_agreed_delays(monkeypatch, slept):
-    row, messages, classify = run(monkeypatch, classify=FakeClassify(OllamaError("refused")))
+    classify = FakeClassify(OllamaError("refused"))
+    with pytest.raises(Unavailable) as raised:
+        run(monkeypatch, classify=classify)
     assert len(classify.calls) == 5
     assert slept == [2.0, 4.0, 8.0, 16.0]
-    assert row.error.startswith("classify: OllamaError")
-    assert row.note == "ollama retries: 4"
-    assert messages.modify_calls == [] and row.action == logbook.Action()
+    assert raised.value.record.note == "ollama retries: 4"
 
 
 def test_ollama_recovering_mid_retry_labels_the_message(monkeypatch, slept):
@@ -302,31 +372,69 @@ def test_ollama_recovering_mid_retry_labels_the_message(monkeypatch, slept):
     assert row.note == "ollama retries: 2"
 
 
-def test_a_fetch_failure_is_a_row_with_no_source(monkeypatch):
-    """Q3: routing was never reached, so no source would be true."""
-    row, messages, classify = run(
-        monkeypatch, get_request=FlakyRequest(http_error(404, "notFound"), failures=99),
-    )
+def test_a_fetch_failure_neither_classifies_nor_modifies(monkeypatch):
+    """A fetch failure that reached routing would classify an empty message."""
+    row, messages, classify = run(monkeypatch, **_fetch(404))
     assert row.error.startswith("fetch: GmailApiError")
-    assert row.source is None and row.prior_labels is None
     assert row.sender == "" and row.subject == ""
     assert classify.calls == [] and messages.modify_calls == []
-    assert logged() == [row]
 
 
-def test_a_modify_failure_is_a_failure_row_noting_the_intended_change(monkeypatch, slept):
+def test_a_modify_failure_notes_the_intended_change(monkeypatch, slept):
     """Q6: probably nothing was applied. If it was, the sweep finds an
     orphan, and the note says what it most likely received."""
     request = FlakyRequest(http_error(500, "backendError"), failures=99)
-    row, _, _ = run(monkeypatch, modify_request=request)
+    with pytest.raises(Unavailable) as raised:
+        run(monkeypatch, modify_request=request)
     assert request.attempts > 1  # _execute retried before giving up
-    assert row.error.startswith("modify: GmailApiError")
-    assert row.action == logbook.Action() and row.labels_after is None
-    assert row.note == f"intended: Receipts; +{PROCESSED} +{RECEIPTS} -INBOX"
-    # A row with an error is never also a classification.
-    assert row.category is None and row.distribution == {}
-    assert row.prior_labels == (INBOX, "UNREAD") and row.source == "model"
-    assert logged() == [row]
+    assert raised.value.record.note == f"intended: Receipts; +{PROCESSED} +{RECEIPTS} -INBOX"
+
+
+@pytest.mark.parametrize("label", [PROCESSED, ERROR])
+def test_a_terminal_message_that_cannot_be_parsed_is_left_alone(monkeypatch, label):
+    """Q1: a redelivered poison message would be re-rowed and counted again."""
+    message = payload(labels=(INBOX, IDS[label]))
+    del message["id"]
+    row, _, _ = run(monkeypatch, message=message)
+    assert row is None and logged() == []
+
+
+def test_the_model_reads_exactly_the_built_message(monkeypatch):
+    """T2: the agent builds the model's input only through `build_user_message`."""
+    _, _, classify = run(monkeypatch)
+    cfg = Config()
+    assert classify.calls[0]["args"] == (classifier.build_user_message(
+        SHOP, "Your order", "Thanks for your order.", "", cfg.body_chars),)
+
+
+def test_a_row_records_when_the_message_arrived_and_its_thread(monkeypatch):
+    row, _, _ = run(monkeypatch)
+    assert row.received == dt.datetime.fromtimestamp(1762000000, dt.UTC)
+    assert row.thread_id == "t1"
+
+
+def test_a_payload_without_a_date_or_thread_records_none(monkeypatch):
+    """Without the mapping, every undated message would read as received in 1970."""
+    message = payload()
+    del message["internalDate"], message["threadId"]
+    row, _, _ = run(monkeypatch, message=message)
+    assert row.received is None and row.thread_id is None
+
+
+def test_the_same_message_processed_twice_is_classified_once(monkeypatch):
+    """ADR-0002: a second delivery by a broker would classify and write again."""
+    classify = FakeClassify(interpretation(RECEIPTS_95))
+    monkeypatch.setattr(classifier, "classify_user_message", classify)
+    mailbox = FakeMailbox({"m1": payload()})
+    kwargs = {"cfg": Config(), "ids_by_name": IDS, "allowlist": ALLOWLIST,
+              "run_id": "r", "run_kind": "poll", "dry_run": False}
+
+    first = classify_and_label(FakeService(mailbox), "m1", **kwargs)
+    second = classify_and_label(FakeService(mailbox), "m1", **kwargs)
+
+    assert first.error is None and second is None
+    assert len(classify.calls) == 1 and len(mailbox.modify_calls) == 1
+    assert logged() == [first]
 
 
 # --- halts: propagated, no row ----------------------------------------------------
@@ -346,24 +454,6 @@ def test_mailbox_wide_errors_halt_the_run(monkeypatch, error, where, expected):
     with pytest.raises(expected):
         run(monkeypatch, **{f"{where}_request": request})
     assert logged() == []
-
-
-def test_a_transport_failure_after_retries_is_a_fetch_failure_row(monkeypatch, slept):
-    """Interim, between Phase 4 steps 2 and 4. gmail_client now retries a
-    dropped connection and raises what survives as GmailApiError with no
-    status, so the agent records it like any fetch failure and the run goes
-    on. Until step 2 it halted the run instead.
-
-    Step 4 replaces this test: the row gains fault="infrastructure" and
-    agent.Unavailable is raised, ending the run (plan §2)."""
-    request = FlakyRequest(TimeoutError("timed out"), failures=99)
-    row, messages, _ = run(monkeypatch, get_request=request)
-
-    assert request.attempts == gmail_client.MAX_ATTEMPTS
-    assert len(slept) == gmail_client.MAX_ATTEMPTS - 1
-    assert row.error == "fetch: GmailApiError: TimeoutError: timed out"
-    assert messages.modify_calls == []
-    assert logged() == [row]
 
 
 def test_a_bug_is_not_turned_into_a_failure_row(monkeypatch):
@@ -486,3 +576,210 @@ def test_the_tally_counts_each_kind_of_outcome(monkeypatch):
 
 def test_an_empty_tally_has_no_rate():
     assert agent.RunTally().per_minute == 0.0
+
+
+# --- dead_letter (§3) -----------------------------------------------------------
+
+
+def dead_letter(svc, dry_run=False):
+    return agent.dead_letter(svc, "m1", "3 message-fault failures", ids_by_name=IDS,
+                             run_id="r", run_kind="backfill", dry_run=dry_run)
+
+
+def test_a_live_dead_letter_adds_error_alone_and_keeps_inbox():
+    """CLAUDE.md: Agent/Error alone, never beside Processed, and INBOX kept."""
+    mailbox = FakeMailbox({"m1": payload()})
+    row = dead_letter(FakeService(mailbox))
+
+    assert [c["format"] for c in mailbox.get_calls] == ["minimal"]
+    assert [c["body"] for c in mailbox.modify_calls] == [
+        {"addLabelIds": [IDS[ERROR]], "removeLabelIds": []}]
+    assert row.source == "dead_letter" and row.note == "3 message-fault failures"
+    assert row.action == Action(add=(ERROR,))
+    assert row.prior_labels == (INBOX, "UNREAD")
+    assert row.labels_after == tuple(sorted((INBOX, "UNREAD", IDS[ERROR])))
+    assert row.run_kind == "backfill" and logged() == [row]
+
+
+def test_a_dry_dead_letter_logs_the_change_and_makes_none():
+    mailbox = FakeMailbox({"m1": payload()})
+    row = dead_letter(FakeService(mailbox), dry_run=True)
+    assert mailbox.modify_calls == []
+    assert row.action == Action(add=(ERROR,)) and row.labels_after is None
+    assert logged() == [row]
+
+
+@pytest.mark.parametrize("label", [PROCESSED, ERROR])
+def test_a_terminal_message_is_not_dead_lettered(label):
+    mailbox = FakeMailbox({"m1": payload(labels=(INBOX, IDS[label]))})
+    assert dead_letter(FakeService(mailbox)) is None
+    assert mailbox.modify_calls == [] and logged() == []
+
+
+@pytest.mark.parametrize("status", [404, 400])
+def test_a_message_fault_reading_labels_propagates_without_a_row(status):
+    """R3: a 400 mapped to Unavailable would end every cycle at the limit."""
+    mailbox = FakeMailbox({"m1": payload()},
+                          failing={"m1": FlakyRequest(http_error(status), failures=99)})
+    with pytest.raises(gmail_client.GmailApiError) as raised:
+        dead_letter(FakeService(mailbox))
+    assert not isinstance(raised.value, Forbidden) and raised.value.status == status
+    assert mailbox.modify_calls == [] and logged() == []
+
+
+def test_infrastructure_reading_labels_is_unavailable_without_a_row(slept):
+    mailbox = FakeMailbox({"m1": payload()},
+                          failing={"m1": FlakyRequest(http_error(500), failures=99)})
+    with pytest.raises(Unavailable) as raised:
+        dead_letter(FakeService(mailbox))
+    assert raised.value.record is None
+    assert mailbox.modify_calls == [] and logged() == []
+
+
+def test_a_failed_dead_letter_modify_is_unavailable_without_a_row(slept):
+    """Q2: a failure row here would reset E9's count with Agent/Error never applied."""
+    messages = FakeMessages(message=payload(),
+                            modify_request=FlakyRequest(http_error(500), failures=99))
+    with pytest.raises(Unavailable) as raised:
+        dead_letter(FakeService(messages))
+    assert raised.value.record is None and logged() == []
+
+
+@pytest.mark.parametrize("where", ["get", "modify"])
+def test_a_forbidden_dead_letter_propagates(where):
+    request = FlakyRequest(http_error(403, "insufficientPermissions"), failures=99)
+    messages = FakeMessages(message=payload(), **{f"{where}_request": request})
+    with pytest.raises(Forbidden):
+        dead_letter(FakeService(messages))
+    assert logged() == []
+
+
+# --- reconcile_needs_review (§3, A6) ----------------------------------------------
+
+
+def refiled(message_id, *labels):
+    message = payload(labels=(IDS[NEEDS_REVIEW], IDS[PROCESSED], *labels))
+    return message | {"id": message_id}
+
+
+def nr_row(message_id="m1", *, run_id="nr-run", confidence=0.55, dry_run=False,
+           add=(NEEDS_REVIEW, PROCESSED), error=None, at="2026-11-20T10:00Z"):
+    """A model row for `message_id`, by default the one that sent it to review."""
+    failed = error is not None
+    return Record(
+        timestamp=dt.datetime.fromisoformat(at), run_id=run_id, run_kind="backfill",
+        message_id=message_id, source="model", dry_run=dry_run,
+        sender=SHOP, subject="Hmm", received=dt.datetime(2024, 3, 5, tzinfo=dt.UTC),
+        thread_id="t9",
+        category=None if failed else Category.UPDATES,
+        confidence=None if failed else confidence,
+        action=Action() if failed else Action(add=add),
+        prior_labels=(INBOX,), error=error, fault="message" if failed else None,
+    )
+
+
+def reconcile(mailbox, dry_run=False):
+    return agent.reconcile_needs_review(FakeService(mailbox), ids_by_name=IDS,
+                                        run_id="poll-run", dry_run=dry_run)
+
+
+def test_no_re_files_reads_nothing_else(monkeypatch):
+    """The normal case, every minute: one search, and the log is never read."""
+    def unread():
+        raise AssertionError("the log was read")
+    monkeypatch.setattr(logbook, "read_all", unread)
+    mailbox = FakeMailbox({})
+    assert reconcile(mailbox) == ([], [])
+    assert [c["q"] for c in mailbox.list_calls] == [REFILED_QUERY]
+    assert mailbox.get_calls == []
+
+
+def test_a_re_file_removes_only_needs_review_and_records_the_correction():
+    logbook.append(nr_row())
+    mailbox = FakeMailbox({"m1": refiled("m1", IDS[RECEIPTS])}, hits=["m1"])
+    rows, ambiguous = reconcile(mailbox)
+
+    assert ambiguous == []
+    assert [c["body"] for c in mailbox.modify_calls] == [
+        {"addLabelIds": [], "removeLabelIds": [IDS[NEEDS_REVIEW]]}]
+    [row] = rows
+    assert (row.source, row.run_kind, row.run_id) == ("correction", "poll", "poll-run")
+    assert row.category is Category.RECEIPTS
+    assert (row.original_category, row.original_confidence, row.original_run_id) == (
+        Category.UPDATES, 0.55, "nr-run")
+    assert (row.sender, row.subject, row.thread_id) == (SHOP, "Hmm", "t9")
+    assert row.received == dt.datetime(2024, 3, 5, tzinfo=dt.UTC)
+    assert row.action == Action(remove=(NEEDS_REVIEW,))
+    assert row.prior_labels == (IDS[NEEDS_REVIEW], IDS[PROCESSED], IDS[RECEIPTS])
+    assert row.labels_after == tuple(sorted((IDS[PROCESSED], IDS[RECEIPTS])))
+    assert row.note is None
+    assert logged()[-1] == row
+
+
+def test_the_original_is_the_newest_live_row_that_sent_it_to_review():
+    """T6: a dry or confident row is not what the human overrode."""
+    for record in [
+        nr_row(run_id="older", at="2026-11-01T10:00Z"),
+        nr_row(run_id="newest", confidence=0.61, at="2026-11-10T10:00Z"),
+        nr_row(run_id="dry", dry_run=True, at="2026-11-11T10:00Z"),
+        nr_row(run_id="confident", confidence=0.95, add=(PROCESSED, RECEIPTS),
+               at="2026-11-13T10:00Z"),
+        nr_row("other", run_id="other-message", at="2026-11-14T10:00Z"),
+    ]:
+        logbook.append(record)
+    mailbox = FakeMailbox({"m1": refiled("m1", IDS[RECEIPTS])}, hits=["m1"])
+    [row], _ = reconcile(mailbox)
+    assert row.original_run_id == "newest" and row.original_confidence == 0.61
+
+
+def test_a_re_file_with_no_original_is_still_recorded():
+    mailbox = FakeMailbox({"m1": refiled("m1", IDS[RECEIPTS])}, hits=["m1"])
+    [row], _ = reconcile(mailbox)
+    assert row.note == "no model row found"
+    assert row.original_category is None and row.original_run_id is None
+    assert row.category is Category.RECEIPTS
+
+
+def test_two_category_labels_are_ambiguous_and_left_alone():
+    mailbox = FakeMailbox({"m1": refiled("m1", IDS[RECEIPTS], IDS[TO_ACTION])}, hits=["m1"])
+    assert reconcile(mailbox) == ([], ["m1"])
+    assert mailbox.modify_calls == [] and logged() == []
+
+
+@pytest.mark.parametrize("message", [
+    payload(labels=(IDS[PROCESSED], IDS[RECEIPTS])),          # Needs Review already gone
+    payload(labels=(IDS[NEEDS_REVIEW], IDS[PROCESSED])),      # category removed again
+], ids=["needs-review-gone", "category-gone"])
+def test_a_message_changed_since_the_search_is_skipped(message):
+    mailbox = FakeMailbox({"m1": message}, hits=["m1"])
+    assert reconcile(mailbox) == ([], [])
+    assert mailbox.modify_calls == [] and logged() == []
+
+
+@pytest.mark.parametrize("status", [404, 400])
+def test_a_message_gone_or_refused_is_skipped_and_the_rest_reconciled(status):
+    """C1: one re-file that 400s would otherwise end every poll cycle."""
+    mailbox = FakeMailbox({"m2": refiled("m2", IDS[RECEIPTS])}, hits=["m1", "m2"],
+                          failing={"m1": FlakyRequest(http_error(status), failures=99)})
+    rows, ambiguous = reconcile(mailbox)
+    assert [r.message_id for r in rows] == ["m2"] and ambiguous == []
+
+
+def test_a_failure_partway_is_unavailable_and_keeps_earlier_rows(slept):
+    mailbox = FakeMailbox(
+        {"m1": refiled("m1", IDS[RECEIPTS]), "m2": refiled("m2", IDS[RECEIPTS])},
+        hits=["m1", "m2"], failing={"m2": FlakyRequest(http_error(500), failures=99)},
+    )
+    with pytest.raises(Unavailable) as raised:
+        reconcile(mailbox)
+    assert raised.value.record is None
+    assert [r.message_id for r in logged()] == ["m1"]
+
+
+def test_a_dry_reconciliation_logs_the_correction_and_makes_no_change():
+    """T8, like every writer: the row says what a live cycle would do."""
+    mailbox = FakeMailbox({"m1": refiled("m1", IDS[RECEIPTS])}, hits=["m1"])
+    [row], _ = reconcile(mailbox, dry_run=True)
+    assert mailbox.modify_calls == []
+    assert row.dry_run and row.labels_after is None
+    assert row.action == Action(remove=(NEEDS_REVIEW,))

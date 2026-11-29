@@ -159,11 +159,10 @@ class Record(BaseModel):
         Writes are strict, so a row that fails here is never appended. Reads
         stay tolerant: `read_all` counts such a line as skipped.
 
-        Only `fault => error` is checked here. The other direction is not a
-        validator, because validators also run in `read_all`, and an old
+        Only `fault => error` is checked here. `error => fault` is checked
+        in `append`, since validators also run in `read_all`, and an old
         failure row with no `fault` must read as an uncounted row rather than
-        a skipped line. Phase 4 step 4 adds it as a write-time check in
-        `append` (step 3 Q1).
+        a skipped line (step 3 Q1).
         """
         changes = bool(self.action.add or self.action.remove)
         if changes and self.prior_labels is None:
@@ -200,9 +199,11 @@ class Record(BaseModel):
 
         # A success that answered carries its answer: `decision` leaves
         # category None only on a failure or a dead-letter (review R3). A
-        # failed correction may still lack one (step 3 finding 7).
-        if (self.source in ("model", "prefilter", "reply", "correction")
-                and self.error is None and self.category is None):
+        # correction always does, since nothing writes a failed one (step 4 T9).
+        if self.category is None and (
+            self.source == "correction"
+            or (self.source in ("model", "prefilter", "reply") and self.error is None)
+        ):
             raise ValueError("a successful row must carry its category")
         # Neither source called the model, so model output on one is a row
         # copied from another and would be counted as a classification (R2).
@@ -235,7 +236,11 @@ def append(record: Record, path: Path | None = None) -> None:
     `path=None` resolves LOG_PATH at call time rather than binding it as a
     default argument, which would freeze the module-level value at import and
     make the test suite's redirect into tmp_path silently ineffective.
+
+    Raises ValueError for a failure without a `fault` (step 3 Q1).
     """
+    if record.error is not None and record.fault is None:
+        raise ValueError("a failed row must carry its fault")
     path = LOG_PATH if path is None else path
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:

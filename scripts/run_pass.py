@@ -17,9 +17,10 @@ The query is always received mail not yet `Agent/Processed` or `Agent/Error`
 Before the first message, one synthetic classification checks that Ollama
 answers, so a run with the model down stops before logging anything. The
 ids are listed once, up front; a message labelled since is skipped by the
-agent. Errors about the whole mailbox (auth, any 403), transport errors and
-bugs halt the run. The summary still prints, and after a live run so does
-the `undo_run.py` command for its window, built from the log.
+agent. Errors about the whole mailbox (auth, any 403) and bugs halt the
+run; infrastructure that stays down after its retries (`agent.Unavailable`)
+stops it. The summary still prints, and after a live run so does the
+`undo_run.py` command for its window, built from the log.
 
 Exit 0 when no message failed, 1 otherwise. Every decision is made in
 `app/agent.py`; this script only wires it up and prints.
@@ -83,14 +84,21 @@ def main() -> int:
     try:
         for n, message_id in enumerate(message_ids, start=1):
             started = time.perf_counter()
-            row = agent.classify_and_label(
-                svc, message_id,
-                cfg=cfg, ids_by_name=ids_by_name, allowlist=allowlist,
-                run_id=run_id, run_kind="manual", dry_run=not args.live,
-            )
+            stopped = None
+            try:
+                row = agent.classify_and_label(
+                    svc, message_id,
+                    cfg=cfg, ids_by_name=ids_by_name, allowlist=allowlist,
+                    run_id=run_id, run_kind="manual", dry_run=not args.live,
+                )
+            except agent.Unavailable as error:
+                row, stopped = error.record, error
             seconds = time.perf_counter() - started
             tally.add(row, seconds)
             print(_describe(n, len(message_ids), message_id, row, seconds, live=args.live))
+            if stopped is not None:
+                print(f"stopped, infrastructure unavailable: {stopped}")
+                return 1
     finally:
         _summarise(tally, run_id, live=args.live)
 

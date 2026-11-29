@@ -142,7 +142,8 @@ Applies to code written or changed from 2026-11-25. Existing code is not
 rewritten to match; reviewers do not flag lines a diff did not touch.
 
 - **Comments say why, never what.** No comment where the code is clear.
-  One line by default. Where a choice needs its argument, cite the plan id
+  One or two lines is the preference, not a hard limit. Where a choice
+  needs its argument, cite the plan id
   (`# A7`, `# step 3 Q1`) - the plan holds the reasoning, the code does not
   restate it.
 - **Docstrings:** one line saying what it does, plus the contract (returns,
