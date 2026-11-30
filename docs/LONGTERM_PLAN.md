@@ -357,6 +357,12 @@ exists to answer the first three.
 12. **Region.** Flex Consumption, Static Web Apps and the chosen Foundry
     model are not available in every region. Pick one region where all of
     them are, before S2.
+13. **Gmail access through MCP.** Reported by the human on 2026-11-29 and
+    not yet verified: Google requires mail connections to go through MCP
+    by early 2027. If it is true, everything behind `app/gmail_client.py`
+    is refactored, and question 5 is reopened. Research it before S0 is
+    planned: the source, the date, what it covers (is the REST API
+    retired, or only new clients?), and whether v1 has to move first.
 
 ---
 
