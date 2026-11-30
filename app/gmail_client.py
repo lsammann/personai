@@ -216,6 +216,10 @@ class GmailApiError(GmailError):
         super().__init__(message)
 
 
+# Statuses that are one message's fault (§2): the rest are infrastructure.
+MESSAGE_FAULT_STATUSES = frozenset({400, 404})
+
+
 class Forbidden(GmailApiError):
     """Any 403 that outlasted the backoff, or was never retried.
 

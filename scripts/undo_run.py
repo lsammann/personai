@@ -12,15 +12,23 @@ when the email arrived. At most `undo.MAX_WINDOW` apart; `--until` may not
 be in the future.
 
 `--window-for RUN_ID` does not undo anything. It reads the log, prints the
-command above with the window that covers that run's applied rows, and
-exits: no Gmail call and no scope check (step 8 decision Q4). It is for when
+command above for each window that covers that run's applied rows, newest
+first, and exits: no Gmail call and no scope check (step 8 decision Q4). Run
+them in the order printed (Phase 4 step 6 R8). It is for when
 `run_pass.py`'s own printout of that command has been lost.
 
 Prints the plan by default. Writes only with `--apply`: one atomic
 `modify_labels` per message, reversing exactly what the log says the agent
 changed, measured against the labels the message has now. A message the
-reader changed since keeps their changes. `--verify` then re-fetches every
-message and checks it, exiting non-zero on any mismatch.
+reader changed since keeps their changes. `--verify` re-reads each message
+right after its change and checks it. A mismatch does not stop the rest.
+
+A message whose labels cannot be read because of a 400 or 404 is a failure,
+and the rest go on. Any other Gmail error halts. To recover, run the same
+command again: finished messages are planned against their current labels,
+so they need no second change - except mail undo put back in the inbox and
+the reader has archived since, which is put back again (Phase 4
+step 6 R4).
 
 Always sweeps the whole mailbox for `Agent/Processed` and `Agent/Error`, and
 reports any match with no log row as an orphan. Orphans are never touched.
@@ -28,7 +36,9 @@ reports any match with no log row as an orphan. Orphans are never touched.
 Decisions live in `app/undo.py`; this script only calls Gmail and prints.
 Writes its report to `data/undo/<stamp>.jsonl`, never to the classification
 log. Exit 0 means clean: no failures, no mismatches, no orphans, and no
-message held because its log rows contradict its prior labels.
+message held because its log rows contradict its prior labels. A 404 is a
+failure: it is mail permanently deleted, or a sign of something systematic
+such as the wrong log, so it never passes unnoticed (Phase 4 step 6 R6).
 """
 
 from __future__ import annotations
@@ -36,14 +46,16 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import sys
+from collections import Counter
 from pathlib import Path
-
-from google.auth.exceptions import RefreshError
 
 from app import auth, config, gmail_client, logbook, runlock, undo
 from app.categories import REQUIRED_LABELS
 
 REPORT_DIR = config.DATA_DIR / "undo"
+
+# The pace measured to finish without a retry (Phase 4 step 6); see `throttle`.
+PACE_SECONDS = 0.5
 
 
 def main() -> int:
@@ -114,96 +126,88 @@ def _run(args: argparse.Namespace, window: undo.Window, log_path: Path) -> int:
     print(f"Window: {window.since.isoformat()} to {window.until.isoformat()} - "
           f"{sum(map(len, selected.values()))} rows, {len(selected)} messages\n")
 
-    # 6. The sweep: report only.
+    # 6. The sweep: report only, and printed before the first write.
     orphan_ids = sorted(undo.orphans(gmail_client.search_ids(svc, undo.SWEEP_QUERY), records))
-
-    # 7. Plan each message against its labels now.
-    plans: dict[str, undo.MessagePlan] = {}
-    before: dict[str, tuple[str, ...]] = {}
-    failures = 0
-    for message_id, rows in selected.items():
-        try:
-            message = gmail_client.fetch(svc, message_id)
-        except (gmail_client.NotAuthenticated, RefreshError):
-            raise  # an auth failure halts the run (DESIGN.md -> Error handling)
-        except Exception as error:  # noqa: BLE001 - one message must not stop the rest
-            failures += 1
-            print(f"  {message_id}  FETCH FAILED: {error}")
-            continue
-        before[message_id] = message.label_ids
-        plans[message_id] = undo.plan_message(rows, message.label_ids, ids_by_name)
-        print(_describe(plans[message_id], message.subject, ids_by_name))
-    held = [plan for plan in plans.values() if plan.held]
-
     _print_orphans(orphan_ids)
 
-    if not args.apply:
-        print("\nPlan only. Rerun with --apply to make these changes.")
-        return 0 if not (failures or orphan_ids or held) else 1
-
-    # 8. Apply: one atomic call per message, and its report line right after.
+    # 7. One message at a time (Phase 4 step 6 Q1): read, plan, modify, verify.
     report_path = REPORT_DIR / f"{logbook.new_run_id()}.jsonl"
-    print(f"\nApplying. Report: {report_path}")
-    changed = 0
-    for message_id, plan in plans.items():
-        rows = selected[message_id]
+    print(f"\nApplying. Report: {report_path}" if args.apply else "\nPlan:")
+    wait = gmail_client.throttle(PACE_SECONDS)
+    tally: Counter[str] = Counter()
+    for number, (message_id, rows) in enumerate(selected.items(), start=1):
+        head = f"  {number}/{len(selected)}  {message_id}  {rows[0].subject[:50]!r}"
+        row_timestamps = tuple(row.timestamp for row in rows)
+
+        wait()
+        try:
+            before = gmail_client.labels_of(svc, message_id)
+        except gmail_client.GmailApiError as error:
+            if error.status not in gmail_client.MESSAGE_FAULT_STATUSES:
+                raise
+            tally["failed"] += 1
+            print(f"{head}\n      READ FAILED: {error}")
+            if args.apply:
+                _report(report_path, undo.UndoReport(
+                    message_id=message_id, outcome="failed",
+                    row_timestamps=row_timestamps, detail=(str(error),),
+                ))
+            continue
+
+        plan = undo.plan_message(rows, before, ids_by_name)
+        print(_describe(head, plan, ids_by_name))
+        tally["held"] += plan.held is not None
+        tally["already reverted"] += plan.already_reverted
+        if not args.apply:
+            continue
+
         entry = {
             "message_id": message_id,
             "removed": tuple(undo.label_names(plan.remove_ids, ids_by_name)),
             "added": tuple(undo.label_names(plan.add_ids, ids_by_name)),
             "stray": tuple(undo.label_names(plan.stray, ids_by_name)),
-            "row_timestamps": tuple(row.timestamp for row in rows),
+            "row_timestamps": row_timestamps,
         }
         if plan.held:
             _report(report_path, undo.UndoReport(outcome="held", detail=(plan.held,), **entry))
-            continue
+            continue  # untouched on purpose; nothing to verify
         if plan.already_reverted:
             _report(report_path, undo.UndoReport(outcome="already_reverted", **entry))
-            continue
-        try:
-            after = gmail_client.modify_labels(
-                svc, message_id, add_ids=plan.add_ids, remove_ids=plan.remove_ids
-            )
-        except (gmail_client.NotAuthenticated, RefreshError):
-            raise
-        except Exception as error:  # noqa: BLE001
-            failures += 1
-            print(f"  {message_id}  MODIFY FAILED: {error}")
-            _report(report_path, undo.UndoReport(outcome="failed", detail=(str(error),), **entry))
-            continue
-        changed += 1
-        _report(report_path, undo.UndoReport(outcome="applied", labels_after=after, **entry))
-    reverted = sum(plan.already_reverted for plan in plans.values())
-    print(f"  {changed} changed, {reverted} already reverted, "
-          f"{len(held)} held, {failures} failed")
-
-    # 9. Verify: re-fetch, and check against the rule in undo.verify.
-    mismatches = 0
-    if args.verify:
-        print("\nVerifying:")
-        verified = 0
-        for message_id, plan in plans.items():
-            if plan.held:
-                continue  # untouched on purpose; nothing to verify
+        else:
+            wait()
             try:
-                now_ids = gmail_client.fetch(svc, message_id).label_ids
-            except (gmail_client.NotAuthenticated, RefreshError):
+                after = gmail_client.modify_labels(
+                    svc, message_id, add_ids=plan.add_ids, remove_ids=plan.remove_ids
+                )
+            except gmail_client.GmailError as error:  # Phase 4 step 6 R7
+                _report(report_path, undo.UndoReport(
+                    outcome="failed",
+                    detail=(str(error), "result may be unknown: Gmail may have applied it"),
+                    **entry,
+                ))
                 raise
-            except Exception as error:  # noqa: BLE001
-                failures += 1
-                print(f"  {message_id}  RE-FETCH FAILED: {error}")
-                continue
-            problems = undo.verify(selected[message_id], before[message_id], now_ids, ids_by_name)
+            tally["changed"] += 1
+            _report(report_path, undo.UndoReport(outcome="applied", labels_after=after, **entry))
+
+        if args.verify:
+            wait()
+            now_ids = gmail_client.labels_of(svc, message_id)
+            problems = undo.verify(rows, before, now_ids, ids_by_name)
             outcome = "mismatch" if problems else "verified"
-            mismatches += bool(problems)
-            verified += not problems
-            print(f"  {message_id}  {'MISMATCH: ' + '; '.join(problems) if problems else 'ok'}")
+            tally[outcome] += 1
+            print(f"      {'MISMATCH: ' + '; '.join(problems) if problems else 'verified'}")
             _report(report_path, undo.UndoReport(
                 message_id=message_id, outcome=outcome, labels_after=now_ids, detail=tuple(problems),
             ))
-        print(f"  {verified} ok, {mismatches} mismatched")
 
-    clean = not (failures or mismatches or orphan_ids or held)
+    print(f"\n{tally['changed']} changed, {tally['already reverted']} already reverted, "
+          f"{tally['held']} held, {tally['failed']} failed")
+    if args.verify:
+        print(f"{tally['verified']} verified, {tally['mismatch']} mismatched")
+    if not args.apply:
+        print("Plan only. Rerun with --apply to make these changes.")
+
+    clean = not (tally["failed"] or tally["mismatch"] or tally["held"] or orphan_ids)
     print("\nClean." if clean else "\nNot clean - see above.")
     return 0 if clean else 1
 
@@ -214,16 +218,18 @@ def _print_window(run_id: str, log_path: Path, log_arg: Path | None) -> int:
         print(f"Warning: {skipped} unreadable lines in {log_path}; the window "
               "is built from the readable rows only.")
     try:
-        since, until = undo.window_for_run(records, run_id)
+        windows = undo.windows_for_run(records, run_id)
     except ValueError as error:
         print(error)
         return 1
-    print(undo.undo_command(since, until, None if log_arg is None else str(log_arg)))
+    if len(windows) > 1:
+        print("Run these in order, newest first:")
+    for since, until in windows:
+        print(undo.undo_command(since, until, None if log_arg is None else str(log_arg)))
     return 0
 
 
-def _describe(plan: undo.MessagePlan, subject: str, ids_by_name: dict[str, str]) -> str:
-    head = f"  {plan.message_id}  {subject[:50]!r}"
+def _describe(head: str, plan: undo.MessagePlan, ids_by_name: dict[str, str]) -> str:
     if plan.held:
         return f"{head}\n      HELD, not touched: {plan.held}"
     if plan.already_reverted:

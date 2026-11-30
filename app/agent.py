@@ -88,10 +88,6 @@ PREFLIGHT_EMAIL = (
 )
 
 
-# Fetch statuses that are the message's fault (§2): the rest are infrastructure.
-MESSAGE_FAULT_STATUSES = frozenset({400, 404})
-
-
 class Unavailable(Exception):
     """Infrastructure failed after its retries; never counts toward dead-lettering (A7).
 
@@ -190,7 +186,7 @@ def classify_and_label(
     except gmail_client.Forbidden:
         raise
     except gmail_client.GmailApiError as error:
-        fault = "message" if error.status in MESSAGE_FAULT_STATUSES else "infrastructure"
+        fault = "message" if error.status in gmail_client.MESSAGE_FAULT_STATUSES else "infrastructure"
         return _failed(row, "fetch", error, fault, notes)
 
     prior = gmail_client.response_labels(raw)
@@ -335,7 +331,7 @@ def dead_letter(
     except gmail_client.Forbidden:
         raise
     except gmail_client.GmailApiError as error:
-        if error.status in MESSAGE_FAULT_STATUSES:
+        if error.status in gmail_client.MESSAGE_FAULT_STATUSES:
             raise
         raise Unavailable(_error("dead_letter", error), None) from error
     prior_names = _prior_names(prior, names_by_id)
@@ -393,7 +389,7 @@ def reconcile_needs_review(
         except gmail_client.Forbidden:
             raise
         except gmail_client.GmailApiError as error:
-            if error.status in MESSAGE_FAULT_STATUSES:  # step 4 C1
+            if error.status in gmail_client.MESSAGE_FAULT_STATUSES:  # step 4 C1
                 continue
             raise Unavailable(_error("reconcile", error), None) from error
         prior_names = _prior_names(prior, names_by_id)

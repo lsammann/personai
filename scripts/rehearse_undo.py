@@ -2,7 +2,7 @@
 """Write the undo rehearsal's fixture: real label changes on throwaway mail.
 
     rehearse_undo.py            print what it would do; change nothing
-    rehearse_undo.py --apply    label M1-M5 and write their log rows
+    rehearse_undo.py --apply    label M1-M5 and M7, and write their log rows
 
 Phase 3 step 6, Part 3. It changes labels through `modify_labels` the way
 step 7's agent will, so the rehearsal tests the write half as well as undo:
@@ -12,7 +12,7 @@ the real `decide_*` functions, `decision.effective_change`, ONE
 
 **It cannot touch real mail.** It acts only on messages whose subject is
 exactly `[personai rehearsal] M<n>`, found by search, and refuses to run
-unless M1-M6 each appear exactly once and nothing untagged matches. There is
+unless M1-M7 each appear exactly once and nothing untagged matches. There is
 no `--ids` or `--query`: the tag is the only way in. It also refuses unless
 each message is in the state the rehearsal starts from (see `check_start`).
 
@@ -22,7 +22,8 @@ a metric. M6 gets nothing - it is the planted orphan, labelled by hand.
 
 When done, prints the exact `undo_run.py` command for the window it wrote.
 Kept after the rehearsal passes so it can be rerun if undo changes (step 6
-decision Q9). Fixture and expectations: docs/PHASE3_PLAN.md, Step 6, Part 3.
+decision Q9). Fixture and expectations: docs/PHASE3_PLAN.md, Step 6, Part 3;
+M7, which the human moves to Trash before undo: docs/PHASE4_PLAN.md, Step 6.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ from app.decision import Decision
 REHEARSAL_LOG = config.DATA_DIR / "rehearsal" / "classifications.jsonl"
 TAG = "[personai rehearsal]"
 SEARCH = f'subject:"{TAG}" -in:drafts'
-ALL_TAGS = tuple(f"{TAG} M{n}" for n in range(1, 7))
+ALL_TAGS = tuple(f"{TAG} M{n}" for n in range(1, 8))
 ORPHAN_TAG = f"{TAG} M6"
 
 
@@ -70,7 +71,7 @@ class Fixture:
 
 
 def _fixtures() -> list[Fixture]:
-    """M1-M5, as in the plan's fixture table."""
+    """M1-M5 as in the Phase 3 plan's fixture table, and M7 (Phase 4 step 6)."""
     receipts = label_for(Category.RECEIPTS)
     to_action = label_for(Category.TO_ACTION)
     return [
@@ -85,6 +86,9 @@ def _fixtures() -> list[Fixture]:
         # remove INBOX; its effective change must not.
         Fixture(f"{TAG} M5", False, _distribution(Category.RECEIPTS, 0.95),
                 frozenset({receipts, PROCESSED}), frozenset({INBOX})),
+        # Trashed by hand before undo, which must not put it back in the inbox.
+        Fixture(f"{TAG} M7", True, _distribution(Category.RECEIPTS, 0.95),
+                frozenset({receipts, PROCESSED}), frozenset({INBOX})),
     ]
 
 
@@ -98,6 +102,25 @@ def _decide(fixture: Fixture, cfg: config.Config) -> Decision:
     )
 
 
+def _record(
+    fixture: Fixture, message: gmail_client.Message, chosen: Decision,
+    action: logbook.Action, *, labels_after: tuple[str, ...], run_id: str,
+    cfg: config.Config,
+) -> logbook.Record:
+    """The log row for one labelled fixture."""
+    return logbook.Record(
+        run_id=run_id, run_kind="manual", message_id=message.id,
+        sender=message.sender, subject=message.subject,
+        source="dead_letter" if fixture.distribution is None else "model",
+        category=chosen.category, confidence=chosen.confidence,
+        distribution=fixture.distribution or {},
+        confidence_threshold=cfg.confidence_threshold,
+        to_action_floor=cfg.to_action_floor,
+        prior_labels=message.label_ids, labels_after=labels_after,
+        action=action, dry_run=False, note="rehearsal fixture",
+    )
+
+
 def find_messages(svc) -> dict[str, gmail_client.Message]:
     """tag -> message, or SystemExit saying what is wrong."""
     found: dict[str, list[gmail_client.Message]] = {}
@@ -106,7 +129,7 @@ def find_messages(svc) -> dict[str, gmail_client.Message]:
         if message.subject not in ALL_TAGS:
             raise SystemExit(
                 f"Refusing: {message_id} matches the search but its subject is "
-                f"{message.subject!r}, not one of the six tags."
+                f"{message.subject!r}, not one of the seven tags."
             )
         found.setdefault(message.subject, []).append(message)
     problems = [
@@ -130,7 +153,7 @@ def check_start(fixture: Fixture, message: gmail_client.Message,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--apply", action="store_true", help="label M1-M5 and log them")
+    parser.add_argument("--apply", action="store_true", help="label M1-M5 and M7, and log them")
     args = parser.parse_args()
 
     auth.require_scopes(auth.MODIFY if args.apply else auth.READONLY)
@@ -176,7 +199,7 @@ def _run(args: argparse.Namespace) -> int:
     print(f"  {ORPHAN_TAG}  {messages[ORPHAN_TAG].id}\n      nothing (the planted orphan)")
 
     if not args.apply:
-        print("\nPlan only. Rerun with --apply to label M1-M5.")
+        print("\nPlan only. Rerun with --apply to label M1-M5 and M7.")
         return 0
 
     run_id = logbook.new_run_id()
@@ -191,17 +214,8 @@ def _run(args: argparse.Namespace) -> int:
             remove_ids=[ids_by_name[name] for name in remove],
         )
         logbook.append(
-            logbook.Record(
-                run_id=run_id, run_kind="manual", message_id=message.id,
-                sender=message.sender, subject=message.subject, source="model",
-                category=chosen.category, confidence=chosen.confidence,
-                distribution=fixture.distribution or {},
-                confidence_threshold=cfg.confidence_threshold,
-                to_action_floor=cfg.to_action_floor,
-                prior_labels=message.label_ids, labels_after=after,
-                action=logbook.Action(add=add, remove=remove),
-                dry_run=False, note="rehearsal fixture",
-            ),
+            _record(fixture, message, chosen, logbook.Action(add=add, remove=remove),
+                    labels_after=after, run_id=run_id, cfg=cfg),
             REHEARSAL_LOG,
         )
         print(f"  {fixture.tag}  labelled; now {sorted(names_by_id.get(i, i) for i in after)}")

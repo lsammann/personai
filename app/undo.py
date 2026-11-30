@@ -6,7 +6,7 @@ module does no I/O and never refers to `modify_labels`, which keeps the
 write guard's caller list at the script (Phase 3 plan, step 6).
 
 What undo is for: reversing a RUN, not a single message. A single misfiled
-message is fixed by hand in Gmail - a correction, which Phase 4 handles.
+message is fixed by hand in Gmail - a correction, which undo leaves alone.
 So undo always works over a time window, measured on when the agent changed
 the label (the log row's timestamp), never on when the email arrived (A3).
 
@@ -33,10 +33,12 @@ from app.categories import AGENT_LABELS, INBOX, STOP_LABELS, label_term
 from app.logbook import Record
 
 # The longest window undo accepts. A required window with no default stops an
-# ACCIDENTAL unscoped undo, but not `--since 2020-01-01`. Every Phase 3 write
-# happens in one sitting, so a day is ample. A module constant, like
-# run_pass's LIVE_LIMIT_CAP, for Phase 4 to revisit deliberately.
+# ACCIDENTAL unscoped undo, but not `--since 2020-01-01`. A longer run is
+# undone in pieces (`windows_for_run`).
 MAX_WINDOW = dt.timedelta(hours=24)
+
+# Gmail's ids for these two, which are also their names.
+_TRASH_OR_SPAM = frozenset({"TRASH", "SPAM"})
 
 # Every message the agent has touched carries one of the two stop labels, so
 # this finds them all. Built from STOP_LABELS, never retyped: an undo that
@@ -89,34 +91,38 @@ def _parse_moment(text: str, flag: str) -> dt.datetime:
 
 
 def applied(record: Record) -> bool:
-    """A row that changed a message: live, successful, and non-empty.
+    """Whether undo inverts this row's label change.
 
-    Dry runs changed nothing, and failures apply no labels by rule, so these
-    are the only rows undo inverts - and the only rows that explain a label
-    found on a message (see `orphans`).
+    Dry runs changed nothing, and failures apply no labels by rule. A
+    correction records the human's re-file, which undo does not reverse (E3).
+    So these are the only rows undo inverts - and the only rows that explain
+    a label found on a message (see `orphans`).
     """
     return (
         not record.dry_run
         and record.error is None
+        and record.source != "correction"
         and bool(record.action.add or record.action.remove)
     )
 
 
-def window_for_run(records: Iterable[Record], run_id: str) -> tuple[str, str]:
-    """`--since` and `--until` covering every applied row of one run.
+def windows_for_run(records: Iterable[Record], run_id: str) -> list[tuple[str, str]]:
+    """`--since` and `--until` pairs covering every applied row of one run,
+    newest first: the order to undo them in (Phase 4 step 6 R8).
 
-    Built from the log, which is what `select` reads, so the window matches
-    undo's selection by construction rather than by a second account of when
-    the run happened (step 8 decision Q4). The earliest applied row's
+    Each applied row is in exactly one pair, and each pair spans at most
+    `MAX_WINDOW`. Built from the log, which is what `select` reads, so the
+    windows match undo's selection by construction rather than by a second
+    account of when the run happened (step 8 decision Q4). The earliest
+    applied row's
     timestamp is floored to the second; the latest, floored, plus one second,
     since `--until` is exclusive. Whole seconds rather than minutes: a
     minute rounded up would usually be in the future when printed straight
     after a run, and `parse_window` refuses that.
 
     Undo selects by time, not by run: another run's applied rows inside this
-    window would be undone too. In Phase 3 only one manual run happens at a
-    time, and `undo_run.py` prints its plan before `--apply`, so they would
-    show there.
+    window would be undone too. The plan-only command this becomes shows
+    them before anything is changed.
 
     Raises ValueError if the run has no applied rows: a dry run, or one in
     which every message failed or was skipped, changed nothing to undo.
@@ -128,8 +134,13 @@ def window_for_run(records: Iterable[Record], run_id: str) -> tuple[str, str]:
     ]
     if not moments:
         raise ValueError(f"run {run_id} has no applied rows, so nothing to undo")
-    since, until = min(moments), max(moments) + dt.timedelta(seconds=1)
-    return _format_moment(since), _format_moment(until)
+    start, end = min(moments), max(moments) + dt.timedelta(seconds=1)
+    pieces: list[tuple[str, str]] = []
+    while start < end:
+        piece_end = min(start + MAX_WINDOW, end)
+        pieces.append((_format_moment(start), _format_moment(piece_end)))
+        start = piece_end
+    return pieces[::-1]
 
 
 def undo_command(since: str, until: str, log: str | None = None) -> str:
@@ -147,11 +158,11 @@ def _format_moment(moment: dt.datetime) -> str:
 def select(records: Iterable[Record], window: Window) -> dict[str, list[Record]]:
     """Applied rows in the window, grouped by message, oldest first.
 
-    Raises `UnexpectedRow` on any row that is not agent-shaped. In Phase 3
-    every decision adds only `Agent/` labels and removes only INBOX, and
-    that is what makes unioning several rows for one message safe: no two
-    inverses can conflict. Phase 4's reconciliation will remove `Agent/`
-    labels and break this shape; this check is what makes that loud.
+    Raises `UnexpectedRow` on any row that is not agent-shaped. Every
+    decision adds only `Agent/` labels and removes only INBOX, and that is
+    what makes unioning several rows for one message safe: no two inverses
+    can conflict. A correction removes an `Agent/` label, but is not
+    `applied`; this check makes any other such row loud.
     """
     grouped: dict[str, list[Record]] = {}
     for record in records:
@@ -203,7 +214,8 @@ def plan_message(
       covers everything the agent added, and anything the reader re-filed
       into since (a stray).
     - **INBOX: only if the agent archived it.** Put INBOX back if any row
-      removed it and it is missing now. Restoring INBOX to its earliest
+      removed it and it is missing now, unless the message is now in Trash
+      or Spam (Phase 4 step 6 R5). Restoring INBOX to its earliest
       state instead would override the reader: it would un-archive a
       message they archived themselves, or re-archive one they moved in.
 
@@ -240,7 +252,8 @@ def plan_message(
     take_off = (now & _agent_ids(ids_by_name)) - before
     agent_archived = any(INBOX in row.action.remove for row in rows)
     inbox = ids_by_name[INBOX]
-    put_back = {inbox} if agent_archived and inbox not in now else set()
+    restore = agent_archived and inbox not in now and not now & _TRASH_OR_SPAM
+    put_back = {inbox} if restore else set()
 
     return MessagePlan(
         message_id,
@@ -276,9 +289,10 @@ def verify(
     A = labels after it, L = the last row's labels_after:
 
     - Agent/ labels: A must match P exactly. Undo owns these outright.
-    - INBOX: if the reader moved the message since the agent's write
-      (INBOX in B differs from INBOX in L), A keeps the reader's choice.
-      Otherwise A matches P. With no labels_after, it falls back to P.
+    - INBOX: if B has TRASH or SPAM (Phase 4 step 6 R5), or the reader moved
+      the message since the agent's write (INBOX in B differs from INBOX in
+      L), A keeps the reader's choice. Otherwise A matches P. With no
+      labels_after, only TRASH or SPAM counts as the reader's choice.
     - Everything else (stars, read state, the reader's own labels): A must
       match B. Undo never sends those ids, so this holds by construction;
       it is checked because "an inverse, not an overwrite" claims it.
@@ -300,10 +314,12 @@ def verify(
     if missing:
         problems.append(f"Agent/ labels it had before, now missing: {sorted(names[i] for i in missing)}")
 
-    reader_moved = last_after is not None and (inbox in before) != (inbox in last_after)
-    want_inbox = (inbox in before) if reader_moved else (inbox in prior)
+    readers_choice = bool(before & _TRASH_OR_SPAM) or (
+        last_after is not None and (inbox in before) != (inbox in last_after)
+    )
+    want_inbox = (inbox in before) if readers_choice else (inbox in prior)
     if (inbox in after) != want_inbox:
-        why = "the reader's choice" if reader_moved else "its prior labels"
+        why = "the reader's choice" if readers_choice else "its prior labels"
         state = "in the inbox" if want_inbox else "archived"
         problems.append(f"should be {state}, per {why}")
 

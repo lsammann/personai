@@ -169,12 +169,15 @@ def _summarise(tally: agent.RunTally, run_id: str, *, live: bool) -> None:
     # Built from the log, which is what undo reads (step 8 Q4).
     records, _ = logbook.read_all(config.LOG_PATH)
     try:
-        since, until = undo.window_for_run(records, run_id)
+        windows = undo.windows_for_run(records, run_id)
     except ValueError:
         print("  nothing was applied, so there is nothing to undo.")
         return
     print("  to undo this run (prints its plan; add --apply to act):")
-    print(f"    {undo.undo_command(since, until)}")
+    if len(windows) > 1:
+        print("  run these in order, newest first:")
+    for since, until in windows:
+        print(f"    {undo.undo_command(since, until)}")
 
 
 if __name__ == "__main__":

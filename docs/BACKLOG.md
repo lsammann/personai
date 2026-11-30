@@ -488,6 +488,12 @@ the window — so it is not a per-minute burst limit, and reacting to it does
 not work. Pacing does: 250 fetches at a 0.5s delay completed with zero
 retries.
 
+Measured again for undo on 2026-11-30 (Phase 4 step 6): 300
+`labels_of` reads at the same 0.5 s delay, zero retries. The call itself
+averages 0.365 s, so a paced read takes 0.865 s, and a pass over 12,000
+messages is about 173 minutes. Undo paces its modifies too. No modify has been
+timed.
+
 `gmail_client.throttle()` is opt-in rather than built into `fetch()`, because
 the labelling CLI fetches one message per human decision, roughly every thirty
 seconds, and would gain nothing from sleeping. **Anything that prefetches in
@@ -523,8 +529,8 @@ Found 2026-11-24, while planning Phase 4 step 2. Two packages the code relies
 on directly appear nowhere in `pyproject.toml`. They are installed only
 because something declared happens to pull them in:
 
-- **`google-auth`** is imported by name in `app/auth.py`, `app/gmail_client.py`,
-  `scripts/undo_run.py` and `tests/test_agent.py` (`google.auth.exceptions`,
+- **`google-auth`** is imported by name in `app/auth.py`, `app/gmail_client.py`
+  and `tests/test_agent.py` (`google.auth.exceptions`,
   `google.auth.transport.requests`, `google.oauth2.credentials`). It arrives
   through `google-auth-oauthlib` and `google-api-python-client`.
 - **`requests`** is never imported by name, but `app/auth.py` uses

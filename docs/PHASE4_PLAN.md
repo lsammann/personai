@@ -693,8 +693,9 @@ rest would become slow failures rather than a halt.
 
 **Changes to `scripts/undo_run.py`:**
 - Plans and verifies from `gmail_client.labels_of`. Undo never needs a body.
-- Paced with `gmail_client.throttle(0.5)` on every read. That is the
-  measured-safe rate: about 100 minutes of reads per pass over a night.
+- Paced with `gmail_client.throttle(0.5)` on every per-message call. That is
+  the measured-safe rate. The call's own time comes on top, so a plan-only
+  pass over a night of 12,000 is about 173 minutes (step 6).
 
 **Changes to `app/undo.py`:**
 - **`select` skips `source == "correction"` rows (E3).** Undo reverses the
@@ -712,7 +713,8 @@ rest would become slow failures rather than a halt.
 - **`windows_for_run(records, run_id) -> list[tuple[str, str]]`** replaces
   `window_for_run`'s single window for long runs. The run's applied span is
   cut into consecutive pieces of at most `MAX_WINDOW`. The summary prints one
-  undo command per piece. A night of about 17 h is normally one piece.
+  undo command per piece, newest first, the order to undo them in (step 6
+  R8). A night of about 17 h is normally one piece.
 
 **Tests:**
 - A window with the original row plus the correction: a full revert, with no
@@ -723,8 +725,9 @@ rest would become slow failures rather than a halt.
 - A run longer than 24 h, giving two pieces that `parse_window` accepts.
 
 **At the gate:** after night 1, a plan-only `undo_run.py` (no `--apply`) over
-every piece of that night must complete with no fetch failures before night 2
-runs. It is read-only.
+every piece of that night must complete before night 2 runs. The only read
+failures allowed are 404s the human confirms as mail they permanently
+deleted, with the number recorded (step 6 R6). It is read-only.
 
 ## 11. `scripts/review_run.py` for Phase 4 runs (A12, E1, E8)
 
@@ -775,7 +778,8 @@ and Phase 3 still holds).
 
 **Stop rule, for every step below.** If a message that should have stayed
 visible is found archived:
-1. undo that run's windows (`undo_run.py --apply --verify`);
+1. undo that run's windows (`undo_run.py --apply --verify`), newest first
+   (step 6 R8);
 2. stop;
 3. go back to planning.
 
@@ -797,7 +801,9 @@ visible is found archived:
      Any costly error fires the stop rule. Read as an alarm, not a measure
      (A1).
    - **After night 1 only (E2):** a plan-only `undo_run.py` over every window
-     piece of the night completes with no fetch failures.
+     piece of the night completes. The only read failures allowed are 404s
+     the human confirms as mail they permanently deleted, with the number
+     recorded (step 6 R6). Allow about 3 h for 12,000 messages.
    - **Pass:**
      - message-fault failures at most 0.5% of messages processed
        (infrastructure failures are not counted; E10);
@@ -818,16 +824,18 @@ visible is found archived:
      - Cycles ended by infrastructure, and why.
      - `runner.double_filed`: any message carrying two category labels, which
        means a confident classification the human has corrected (E13).
-6. **Re-file:** take one message out of Needs Review in Gmail by adding a
-   category label. On the next cycle:
+6. **Re-file:** take one message classified less than 24 h earlier out of
+   Needs Review in Gmail by adding a category label. On the next cycle:
    - exactly one `correction` row, with the human's category and the
      original category, confidence and run id;
    - the row's `action.remove` is `Agent/Needs Review`;
    - `Needs Review` gone;
    - `Processed` kept;
    - `INBOX` as the human left it, confirmed by re-fetch;
-   - a plan-only undo over the cycle's window plans a full revert without
-     `UnexpectedRow` (E3).
+   - a plan-only undo over a window covering both the message's model row
+     and its correction plans a full revert without `UnexpectedRow`, and one
+     over a window covering only the correction plans no change (E3, step 6
+     Q3).
 
 ### Gate results
 
@@ -837,8 +845,8 @@ visible is found archived:
 
 ## Build order
 
-**Current step: 6, undo at scale.** Steps 1 and 2 done 2026-11-24, step 3
-2026-11-25, steps 4 and 5 2026-11-29.
+**Current step: 7, the backfill.** Steps 1 and 2 done 2026-11-24, step 3
+2026-11-25, steps 4 and 5 2026-11-29, step 6 2026-11-30.
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
@@ -887,9 +895,14 @@ visible is found archived:
      `--apply`; a write-guard test that every writer script refers to it.
 6. **Undo at scale (§10):** `labels_of` and pacing in `undo_run.py`;
    `select` skips corrections; `windows_for_run`; the five tests.
+   - **Done 2026-11-30** (Step 6 implementation). One message at a time,
+     every per-message call paced, only a 400 or 404 on the planning read
+     goes on, and `INBOX` is never restored to mail in Trash or Spam.
+     Rehearsed on real mail, M7 included.
 7. **The backfill (§4, §6, §9, §11):**
    - `runner.drain`, the counting and the breaker;
-   - `app/runprint.py`, moved from `run_pass.py`;
+   - `app/runprint.py`, moved from `run_pass.py`, with a test that it prints
+     every undo window, newest first (step 6 C2);
    - `scripts/backfill.py`;
    - the guard map;
    - `review_run.py` / `review.py` for Phase 4 runs;
@@ -2114,3 +2127,390 @@ None open. H1 below departs from §5 and E11.
   the three scripts refuses and exits 1; with its flag negated in
   `held_if(...)`, each starts and exits 0 and the suite still passes 846.
   The limit R2 names stands.
+
+## Step 6 implementation
+
+**Status: AGREED 2026-11-30.**
+Covers §10. The app/ diff is about 40 lines (`undo.py`, and a constant
+moved from `agent.py` to `gmail_client.py`), but most of the
+step is `scripts/undo_run.py` (about 100 lines, its loop restructured under
+Q1) and its first tests. This section is sized to those, and to three
+questions that touch writes or the gate.
+
+### What reading the code turned up
+
+1. **Reused:** `gmail_client.labels_of` and `throttle`, `undo.applied`,
+   `_format_moment`, `undo_command`, `MESSAGE_FAULT_STATUSES` (moved, R10),
+   `FakeMailbox`, and `test_labelloop.py:278-284`'s way of loading a script,
+   with the module put in `sys.modules` first: `rehearse_undo.py` has a
+   dataclass and fails to load without it (R1).
+2. **`applied` is the one place to exclude corrections, not `select`
+   (§10).** `orphans` uses it too (`undo.py:262`). Excluding them only in
+   `select` lets a correction "explain" a message whose original row was
+   never logged (the "no model row found" case). Undo would neither select
+   that message nor report it as an orphan.
+3. **The apply loop is unpaced under §10**, which paces reads only.
+   `modify_labels` goes through the same API, and nothing measured says the
+   limit excludes it. Every per-message call is paced instead.
+4. **The per-message `except Exception` (`undo_run.py:128, 172, 198`) also
+   catches `Forbidden`, a 5xx and a dropped connection.** Each has already
+   been through `_execute`'s seven tries. Its `RefreshError` clauses are
+   dead: `_execute` has converted that error since step 2.
+5. **`labels_of` has no subject,** so the plan prints `rows[0].subject`
+   from the log. It is blank for a `dead_letter` row (step 4 T5).
+6. **`rehearse_undo.py --apply` has been broken since step 3.** M3's row is
+   `source="model"` with no category, which `logbook` refuses (step 3 R3). That
+   happens after M3's modify, so M3 is left labelled with no row and M4-M5
+   are never reached. Confirmed by building that row. `"dead_letter"`
+   builds cleanly.
+7. **Labels go stale during a paced undo.** Today it reads every message,
+   then writes every change, then verifies. At the pace measured below,
+   those are hours apart (Q1).
+
+### Read-only check: the logs, and the pace past the 175th read
+
+Expected, written before running (counts only, through app code):
+
+- **The real log:** 0 unreadable rows; `undo.select` raises nothing over
+  a 24 h window starting at each applied row; no `correction` or
+  `dead_letter` rows; every applied row has a non-empty `subject`.
+- **The rehearsal log:** at least one unreadable row (finding 6).
+- **`labels_of`:** 300 reads of queue messages at `throttle(0.5)`, well past
+  the 150th-175th call where unpaced sweeps died, finish with
+  `gmail_client.retry_count` unchanged and no error. The mean time a read
+  gives the real length of a pass over a night.
+
+**Stops the step if** the real log has an unreadable row or a row `select`
+refuses, or if any of the 300 reads is retried or fails: the 0.5 s pace
+would then not hold for `labels_of`, and E2 rests on it.
+
+Result, 2026-11-30: as expected; the step proceeds.
+- **Real log:** 524 rows, 0 unreadable, 12 applied, none without a subject,
+  no window refused; sources are model and reply only.
+- **Rehearsal log:** 4 readable, **1 unreadable**. `undo_run.py --apply`
+  refuses a log with an unreadable row, so a new rehearsal needs a fresh
+  file (Q2).
+- **`labels_of`:** 300 reads, 0 retries. The call itself averages 0.365 s
+  (slowest 0.569 s), so each paced read takes **0.865 s**. A pass over
+  12,000 messages is **about 173 minutes, not §10's 100**. With `--apply
+  --verify`, at three paced calls a message, that is about 8.7 h if a
+  modify takes as long as a read (not measured).
+
+### `app/undo.py`
+
+- **`applied(record)`** also requires `source != "correction"`. `select`,
+  `orphans` and the windows all follow it (finding 2). `UnexpectedRow` stays
+  for any other row that removes an `Agent/` label. The docstrings that
+  predict reconciliation, and `MAX_WINDOW`'s comment, are brought up to date.
+- **`windows_for_run(records, run_id) -> list[tuple[str, str]]`** replaces
+  `window_for_run`, with the same rounding and the same `ValueError`. The
+  span is cut into consecutive half-open pieces of at most `MAX_WINDOW`, so
+  each applied row is in exactly one piece. Pieces are returned, and
+  printed, newest first, the order to undo them in (R8): oldest first can
+  give a false mismatch when a message has rows in two pieces.
+- **Trash and spam are the reader's choice (R5).** `plan_message` never
+  restores `INBOX` to a message whose labels now include `TRASH` or `SPAM`,
+  but still takes its `Agent/` labels off. `verify` matches: if either label
+  was there before undo, `INBOX` must stay as it was then.
+- `UndoReport` does not change (R6).
+
+### `app/gmail_client.py` and `app/agent.py`
+
+`MESSAGE_FAULT_STATUSES` moves next to `GmailApiError`, and `agent.py`'s
+three references follow it. Behaviour does not change. Undo can then use it
+without importing the classification code through `agent` (R10). Step 7's
+`fault_of` uses it from there.
+
+### `scripts/undo_run.py`
+
+Steps 1-6 keep their order: window, scope, lock, labels, log, select, sweep.
+The orphans are printed straight after the sweep, before the first write.
+Then one loop, one message at a time (Q1):
+
+| Per message | When | On a Gmail error |
+|---|---|---|
+| `labels_of`, plan, print `n/total` | always | `MESSAGE_FAULT_STATUSES` (400, 404): a failure, go on to the next message; anything else halts |
+| one `modify_labels`, then its report line | `--apply`, with a change to make | halts |
+| `labels_of`, `undo.verify`, report line | `--verify`, unless held | halts |
+
+- `PACE_SECONDS = 0.5`; one `throttle` wait before each of the three calls.
+- **A failed planning read (R6)** is printed and counted, makes the exit
+  code 1, and under `--apply` writes a `failed` line. A 404 is mail that was
+  permanently deleted, or a sign of something systematic such as the wrong
+  log, so it never passes unnoticed. Ordinary deletion moves mail to Trash,
+  which R5 covers. The script's exit-code docstring says the same.
+- **A mismatch (R9)** is printed as it happens and makes the exit code 1,
+  but the loop carries on. Stopping could block undo for good: a message
+  whose earlier `Agent/` label the reader removed mismatches on every rerun.
+- **The undo report (R7).** Any final `GmailError` from a modify, including
+  `NotAuthenticated`, writes a `failed` line before it is re-raised. The line
+  carries the planned change, and its detail says the result may be unknown,
+  since Gmail may have applied it before the response was lost. Under
+  `--apply`, held and already-reverted messages keep their lines.
+- **Halting** lets the error propagate (CLAUDE.md, no swallowed errors).
+  To recover, run the same command again (R4). Planning uses current
+  labels, so finished messages need no second change, with one exception:
+  mail undo put back in the inbox, and the reader has archived since, is put
+  back again. Today's code does the same. Each finished message that is not
+  held costs two paced reads with `--verify`, or one without: about 4.8 h or
+  2.4 h for 10,000.
+- `--window-for` prints one command per piece, newest first, and says to
+  run them in that order (R8).
+
+`scripts/run_pass.py::_summarise` prints them the same way, until step 7
+moves it into `runprint`. In `scripts/rehearse_undo.py`, M3's row
+becomes `source="dead_letter"`, chosen by `fixture.distribution is None`.
+
+### Guards to break
+
+- `TRASH` or `SPAM` dropped from either check, in `plan_message` or in
+  `verify` → that label's test fails (R5).
+- The `failed` line dropped before the re-raise, or after a failed read →
+  its report test fails (R6, R7).
+- Pieces returned oldest first → the order test fails (R8).
+- `source != "correction"` dropped from `applied` → the correction tests
+  fail, the orphan one included.
+- Piece length raised above `MAX_WINDOW` → the `parse_window` test fails;
+  only the interior `--until` made one second early → the "exactly one
+  piece" test fails (R3).
+- Either read, planning or verify, swapped back to `fetch` → the
+  `format="minimal"` test fails (R3).
+- Any one of the three waits dropped → the waits no longer match the calls.
+- The loop split back into three passes → the read-order test fails;
+  verify run before its modify → the clean-verify assertion fails (R2).
+- The read's halt widened to skip a 503, or the modify's to skip a 400 →
+  its halt test fails.
+- A failed read left out of the exit code → the 400/404 test fails (R6).
+- The loop stopped at a mismatch, or the mismatch left out of the exit
+  code → the mismatch test fails (R9).
+- M3's source put back to `"model"` → the rehearsal-row test fails.
+
+### Tests
+
+- **`tests/test_undo.py`**, §10's five and five more:
+  - a window with the original row and the correction: the human's category
+    and `Processed` come off, and `INBOX` is left as it is;
+  - gate step 6's shape: model row, correction, then undo; `verify` passes;
+  - a correction alone selects nothing;
+  - a `dead_letter` row: only `Agent/Error` comes off, `INBOX` is untouched;
+  - a run longer than 24 h: `parse_window` accepts every piece, and each
+    applied row is in exactly one, including one on a boundary and one half
+    a second before it (R3);
+  - a correction does not explain an orphan;
+  - a run whose only change is a correction has no window;
+  - a span of exactly 24 h is one piece;
+  - an archived message now in `TRASH`, and one in `SPAM`: the `Agent/`
+    labels come off, `INBOX` is not added, and `verify` passes but reports
+    an added `INBOX` (R5);
+  - pieces come back newest first (R8).
+
+  The existing `window_for_run` tests move to the new function.
+- **`tests/test_undo_run.py`** (new) drives `_run` over a `FakeMailbox`.
+  One loader serves both scripts. It calls `monkeypatch.setitem(sys.modules,
+  ...)` before `exec_module` (R1), and runs after `conftest` redirects
+  `DATA_DIR`, because `REPORT_DIR` and `REHEARSAL_LOG` are set at import. It
+  covers:
+  - plan-only: no modify, one wait per read;
+  - `--apply --verify` over two messages: the reads go m1, m1, m2, m2 and
+    both verify clean, which needs each modify to come first (R2). Every get
+    uses `format="minimal"` (R3), `throttle` is given 0.5, and there are as
+    many waits as calls. A wait in the wrong place is not caught;
+  - a 503 on a read halts with later messages unread; a 400 on a modify
+    halts with later messages unmodified, using `FakeMessages`' existing
+    `modify_request`;
+  - a 400 and a 404 on the planning read each go on to the next message and
+    exit 1 (R6);
+  - a mismatch on m1 does not stop m2, and the run exits 1 (R9);
+  - the report: a `failed` line with the planned change when a modify
+    halts, and one for a failed planning read (R6, R7).
+
+  `tests/fakes.py` does not change (R2). Errors on the verify read have no
+  test of their own: they have no special case (R3).
+- **The rehearsal row:** row-building moves out of `_run` into a function
+  the test calls for all six fixtures, M7 included (finding 6,
+  R5). A test that only checks for the word `"dead_letter"` would pass on a row that cannot be built.
+
+### The rehearsal (Q2, R5)
+
+Run by the human before this step is done, and before batch 1: Phase 3
+step 6's procedure A-I, with these changes.
+
+- **Before A:** rename `data/rehearsal/classifications.jsonl`, so the script
+  starts a fresh log.
+- **M7 is new,** and starts in the inbox. Its fixture is M1's: Receipts at
+  0.95, `+Processed +Receipts -INBOX`. `ALL_TAGS` covers M1-M7, and the
+  script labels M1-M5 and M7. M6 is still the planted orphan.
+- **In D,** also move M7 to Trash.
+- **Expected for M7, written before the rehearsal:** the plan removes
+  `Processed` and `Receipts` and does not add `INBOX`. After F it has no
+  `Agent/` label, is still in Trash without `INBOX`, and verifies. In G it
+  is already reverted, like M1-M5. **Any other result stops the step.**
+- `SPAM` is covered by unit tests only.
+
+### Defaults taken
+
+- **U1** Corrections are excluded in `applied`, not only in `select`
+  (finding 2).
+- **U2** Every per-message call is paced, not only reads (finding 3). The
+  sweep stays unpaced: one `messages.list` covers 500 ids.
+- **U3** An error that is not about one message halts undo. Rejected:
+  carrying on through it, at up to a minute of backoff a message, and a
+  breaker, which is more state for a tool run by hand.
+- **U4** A 400 halts a modify but not a read. On a modify it is about the
+  request, such as a stale label id, so every later one would fail (§2).
+- **U5** The wait stays a fixed 0.5 s on top of the call. Rejected:
+  subtracting the call's own time, which runs faster than anything measured.
+- **U6** Consecutive pieces, as §10 says, even if one holds no rows:
+  undoing an empty piece does nothing. Listed newest first (R8).
+
+### Not in this step
+
+- **Step 7:** `runprint` takes over the summary and its undo commands.
+- **Gate:** the plan-only undo over night 1. Allow about 3 h for 12,000
+  messages.
+- A resume command, a progress file, or using undo reports to see what
+  was already restored (R4). Revisit if halts turn out to be common.
+
+### Files touched
+
+`app/undo.py`, `app/gmail_client.py`, `app/agent.py`,
+`scripts/undo_run.py`, `scripts/run_pass.py`,
+`scripts/rehearse_undo.py`; `tests/test_undo.py`, `tests/test_undo_run.py`
+(new). `docs/BACKLOG.md` (the measured pace; `undo_run.py` no longer imports
+`google.auth`), `DESIGN.md` (the undo section, if it describes the passes).
+This plan: §10's read time; the gate's stop rule and
+step 4 (undo a run's pieces newest first, R8); §10 and gate step 4, where
+the only read failures allowed are 404s the human confirms as mail they
+permanently deleted, with the number recorded (R6); gate step 6
+(Q3). Nothing in `data/`, apart from the human's file move in Q2.
+
+### Design questions
+
+**Q1 — One message at a time, or three passes?** **Answered 2026-11-30:
+one message at a time.** *Recommended:* read, plan,
+modify and verify each message before starting the next.
+- With three passes of about 3 h each, `--apply` acts on labels read hours
+  earlier. A re-file made in between keeps its category label.
+- `verify` would compare against labels that old too. Reading one email in
+  between removes `UNREAD`, which is reported as "labels undo does not own
+  changed". Enough of those would hide a real mismatch.
+- *Cost:* `--apply` no longer prints the whole plan before its first write.
+  A run without `--apply` still does.
+- *Rejected:* three passes as now; a second read just before each modify,
+  which adds about 3 h and leaves `verify` comparing across passes.
+- **Would change if:** undo only ever ran on batches of minutes, not nights.
+
+**Q2 — Rehearse again before this step is done?** **Answered 2026-11-30:
+yes** (see The rehearsal). *Recommended:* yes, by the
+human: Phase 3 step 6's procedure A-I on seven new tagged emails, after first
+moving `data/rehearsal/classifications.jsonl` to a dated name. This step
+changes how undo writes. Phase 3 Q9 kept the script for this, and the hard
+rule wants undo shown to work on real messages. It has to be before batch 1:
+the sweep covers the whole mailbox, so against the rehearsal log every
+message the gate labels would be listed as an orphan.
+- *Rejected:* tests alone, since the fakes do not show what Gmail does;
+  using gate batch 1 as the rehearsal, which is real mail.
+- **Would change if:** Q1 is rejected and the write loop gains only waits.
+
+**Q3 — Correct gate step 6's undo check?** **Answered 2026-11-30: yes,
+both windows.** It expects a plan-only undo over
+"the cycle's window" to plan a full revert. If that window holds only the
+correction, §10 says undo does nothing, so the check would fail on correct
+code. *Recommended:* re-file a message classified less than 24 h earlier, then
+check a window covering both its model row and its correction (full revert),
+and one covering only the correction (no change). This is a gate guard, so
+it is settled now, before any batch runs.
+- *Rejected:* making undo act on a correction alone, which reverses E3.
+- **Would change if:** E3 is reopened.
+
+### Decisions taken (plan review, 2026-11-30)
+
+| # | Reviewer | Finding | Outcome | Change |
+|---|---|---|---|---|
+| R1 | plan-reviewer | The script loader cannot load `rehearse_undo.py` | accepted | One loader for both scripts, which registers the module first |
+| R2 | plan-reviewer | `FakeMailbox` cannot express the order or modify-failure tests | rejected | Existing fakes are enough: read order plus a clean verify, and `FakeMessages` for a failed modify. Tried in three loop orders |
+| R3 | plan-reviewer | Four breaks that no listed test catches | accepted in part | Kept: `format="minimal"` on every get, and a row just before a boundary. Dropped: tests for a 404 on modify and for verify-read errors, as neither is special after R6 |
+| R4 | plan-reviewer | A rerun can un-archive mail, and costs more than stated | accepted in part | Both claims corrected; no resume command. Option (b) withdrawn: it can leave mail archived |
+| R5 | plan-reviewer | A trashed message still gets `INBOX` back | accepted | Never for `TRASH` or `SPAM`; `verify` matches; M7 in the rehearsal |
+| R6 | plan-reviewer | A 404 can hide an unverified write, and changes a gate guard | accepted in part | Only a 400 or 404 on the planning read goes on, and it exits 1; anything else halts. Gate step 4 allows only confirmed 404s |
+| R7 | plan-reviewer | The undo report is not specified, above all when a modify halts | accepted, amended by R6 | `failed` line, then re-raise; held and already-reverted lines kept; the `gone` outcome dropped |
+| R8 | plan-reviewer | Undoing pieces oldest first can give a false mismatch | accepted | Newest first wherever pieces are returned, printed or run |
+| R9 | plan-reviewer | Nothing says whether to go on after a mismatch | accepted | Go on, exit 1, one test. Stopping could block every rerun |
+| R10 | plan-reviewer | `agent.MESSAGE_FAULT_STATUSES` does not fit, and makes undo depend on `agent` | accepted in part | Moved to `gmail_client`, with no import of `agent`; after R6 undo treats both statuses alike |
+
+### Changed during build, 2026-11-30
+
+- A plan-only run also prints its counts (already reverted, held, failed) and
+  `Clean.` / `Not clean`, so gate step 4's number of failed reads is printed.
+- The halted-modify test also runs with `NotAuthenticated`, which R7 names.
+- `tests/undo_rows.py` is new: the rows both undo test modules use (C3).
+- The dead-letter test is merged into the M3 plan test (C8).
+- Pacing is checked by the sleeps of the real `throttle`, not a stand-in (C4).
+
+### Decisions taken (code review, 2026-11-30)
+
+| # | Reviewer | Finding | Outcome | Change |
+|---|---|---|---|---|
+| C1 | code-reviewer | Held, orphan, already-reverted and unreadable-log behaviour is untested | accepted, other fix | Four tests; already-reverted starts from a reverted mailbox |
+| C2 | code-reviewer | Neither printer is tested to print every piece | accepted, other fix | A `_print_window` test; the `run_pass.py` copy is deferred to step 7's `runprint` |
+| C3 | quality-reviewer | Rows and ids copied from `test_undo.py` | accepted (b) | `tests/undo_rows.py`; (a) loads `test_undo.py` twice |
+| C4 | quality-reviewer | `Pace` rebuilds an existing way of recording sleeps | accepted | A `slept` fixture through the real `throttle` |
+| C5 | quality-reviewer | `verify` has a second reason for the reader's choice | accepted | Merged into `readers_choice`; the text no longer names Trash or Spam |
+| C6 | quality-reviewer | Three helper parameters are never passed | accepted | Removed |
+| C7 | quality-reviewer | Two correction tests overlap | accepted (b) | Both kept; the second docstring says what breaks |
+| C8 | quality-reviewer | The dead-letter test repeats M3 | accepted, merged by the human | M3 selects a `dead_letter` row; the separate test is deleted. The recommendation was to keep both |
+| C9 | quality-reviewer | The rehearsal test's `sources` repeats `logbook`'s rules | accepted | Removed; the tag list is kept |
+| C10 | quality-reviewer | The summary is printed in two branches | accepted | One summary; plan-only also prints `0 changed` |
+| C11 | quality-reviewer | Edited docstrings in `undo.py` repeat the code and the plan | accepted in part, after rebuttal | `applied`'s summary replaced and one line re-wrapped; untouched text left alone, as the reviewer agreed |
+| C12 | quality-reviewer | Plan references do not name their step | accepted | Named, on lines this step added only |
+| C13 | quality-reviewer | Test docstrings missing or inaccurate | accepted | Three docstrings; a redundant length assertion removed |
+| C14 | quality-reviewer | `load`'s docstring repeats the plan | accepted | Shortened; the `sys.modules` reason moved beside its line |
+
+### Recorded when done
+
+**The rehearsal (Q2, R5) passed, 2026-11-30.** Run by the human over
+`2026-11-30T09:54:24Z` to `11:54:24Z`, on the final code.
+
+- **C:** the plan matched. `--apply` wrote 6 readable rows, 0 unreadable; M3's
+  is `dead_letter` (finding 6).
+- **E:** matched, and M7 had no add-back. M2's To Action was the only stray
+  and M6 the only orphan. Exit 1.
+- **F:** 6 changed, 6 verified, 0 mismatched; exit 1 for M6
+  (`data/undo/20261130T115800-35cd6b.jsonl`).
+- **G:** 6 already reverted, 6 verified, from its report
+  (`20261130T115946-0eab61.jsonl`). The human reported it correct; its
+  printed output was not pasted.
+- **H:** `Orphans: none.`, 6 already reverted, `Clean.`, exit 0.
+- **M7, as predicted:** in Trash, without `INBOX` or an `Agent/` label, in
+  F's and G's verify reads and a separate read-only check after H. That check
+  stands in for the human's look in Gmail, which was not reported item by
+  item. In all three, M1 was in the inbox and starred, M2-M4 in the inbox and
+  M5 archived, none with an `Agent/` label. After H, M6 was in the inbox
+  with none.
+
+- **Tests:** 871 pass, up from 846; ruff clean.
+- **Real-data check** through the built code, 2026-11-30, before the review
+  fixes, all as expected:
+  - real log: 524 rows, 0 unreadable, 12 applied, 0 blank subjects, 0 windows
+    refused; sources model and reply only;
+  - rehearsal log: 4 readable, 1 unreadable;
+  - `labels_of`: 300 reads at 0.5 s, 0 retries, mean 0.374 s, slowest 0.838 s.
+- **Guard breaks,** rerun after the review fixes, each restored with a clean
+  `cmp`:
+  - `TRASH`, `SPAM` dropped from `plan_message`: 1 each; from `verify`: 1 each;
+  - `failed` line dropped before the re-raise: 2; after a failed read: 2;
+  - pieces oldest first: 2; correction not excluded: 5;
+  - piece length above `MAX_WINDOW`: 3; interior `--until` a second early: 3;
+  - planning or verify read by `fetch`: 1 each;
+  - wait dropped: planning 2, modify 1, verify 1;
+  - planning reads in their own pass: 3 (the three-pass split was broken at
+    its first pass only); verify read before its modify: 2;
+  - read skips a 503: 1; modify skips a 400: 1;
+  - failed read left out of the exit code: 2;
+  - loop stops at a mismatch: 1; mismatch left out of the exit code: 1;
+  - M3's source `"model"`: 1.
+- **Breaks added at code review:** held or orphans left out of the exit code:
+  1 each; orphans not printed: 2; `held` or `already_reverted` line dropped:
+  1 each; verify skipped when already reverted: 1; unreadable log accepted: 1;
+  `_print_window` prints only the newest piece: 1; `applied` excludes
+  `dead_letter` rows (C8): 1.

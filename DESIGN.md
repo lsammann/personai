@@ -243,10 +243,14 @@ change, so no `INBOX` remove appears for mail that was already archived), and
 the labels Gmail reported afterwards (`labels_after`). `undo_run.py` reads the
 rows in a window and puts each message back as it was before the agent first
 touched it: every `Agent/` label gained since is removed, and `INBOX` is
-restored only where the agent archived it. One atomic `modify_labels` per
-message, planned against the labels it has *now*, so the reader's own
-changes in between (a star, a hand archive) survive. `--verify` re-fetches
-and checks every message. The label sweep is kept as a cross-check: a
+restored only where the agent archived it, and never on mail now in Trash or
+Spam. Each message is read, changed and verified before the next one starts,
+with every call paced (Phase 4 step 6): at backfill scale, separate passes
+would act on labels hours old. One atomic `modify_labels` per message,
+planned against the labels it has *now*, so the reader's own changes in
+between (a star, a hand archive) survive. Correction rows are skipped: undo
+reverses the agent, not a re-file. `--verify` re-reads each message's labels
+after its change. The label sweep is kept as a cross-check: a
 labelled message with no log row is an **orphan**, reported and never
 touched. The script was written, and rehearsed on throwaway mail, before
 the first live run.
@@ -261,7 +265,8 @@ entire write path, so it is called out here and in the Phase 3 checklist.
 **`undo_run.py` must be time-scoped.** An unscoped undo run, executed after
 several good weeks, would dump thousands of correctly-archived emails back
 into the inbox, so the time window is a **required argument with no
-default**, capped at `undo.MAX_WINDOW` (24h in Phase 3). The window is
+default**, capped at `undo.MAX_WINDOW` (24h). A longer run is undone in
+pieces, newest first. The window is
 matched on the log row's timestamp, when the agent changed the label.
 *Amended in Phase 3:* it was first going to be Gmail's `after:` epoch, but
 that filters on when a message was *received*. A 2023 message labelled by
