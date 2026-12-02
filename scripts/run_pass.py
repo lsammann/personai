@@ -17,9 +17,10 @@ The query is always received mail not yet `Agent/Processed` or `Agent/Error`
 Before the first message, one synthetic classification checks that Ollama
 answers, so a run with the model down stops before logging anything. The
 ids are listed once, up front; a message labelled since is skipped by the
-agent. Errors about the whole mailbox (auth, any 403), transport errors and
-bugs halt the run. The summary still prints, and after a live run so does
-the `undo_run.py` command for its window, built from the log.
+agent. Errors about the whole mailbox (auth, any 403) and bugs halt the
+run; infrastructure that stays down after its retries (`agent.Unavailable`)
+stops it. The summary still prints, and after a live run so does the
+`undo_run.py` command for its window, built from the log.
 
 Exit 0 when no message failed, 1 otherwise. Every decision is made in
 `app/agent.py`; this script only wires it up and prints.
@@ -31,7 +32,17 @@ import argparse
 import sys
 import time
 
-from app import agent, auth, classifier, config, gmail_client, logbook, prefilter, undo
+from app import (
+    agent,
+    auth,
+    classifier,
+    config,
+    gmail_client,
+    logbook,
+    prefilter,
+    runlock,
+    undo,
+)
 from app.categories import REQUIRED_LABELS
 from app.logbook import Record
 
@@ -53,6 +64,15 @@ def main() -> int:
     auth.require_scopes(auth.MODIFY if args.live else auth.READONLY)
     days_left = auth.status().get("days_remaining")
 
+    try:
+        with runlock.held_if(args.live):
+            return _run(args, days_left)
+    except runlock.Busy as error:
+        print(f"Refusing --live: {error}")
+        return 1
+
+
+def _run(args: argparse.Namespace, days_left: int | None) -> int:
     # 3. Everything resolved once per run. label_ids fails closed.
     cfg = config.load()
     allowlist = prefilter.load_allowlist()
@@ -83,14 +103,21 @@ def main() -> int:
     try:
         for n, message_id in enumerate(message_ids, start=1):
             started = time.perf_counter()
-            row = agent.classify_and_label(
-                svc, message_id,
-                cfg=cfg, ids_by_name=ids_by_name, allowlist=allowlist,
-                run_id=run_id, run_kind="manual", dry_run=not args.live,
-            )
+            stopped = None
+            try:
+                row = agent.classify_and_label(
+                    svc, message_id,
+                    cfg=cfg, ids_by_name=ids_by_name, allowlist=allowlist,
+                    run_id=run_id, run_kind="manual", dry_run=not args.live,
+                )
+            except agent.Unavailable as error:
+                row, stopped = error.record, error
             seconds = time.perf_counter() - started
             tally.add(row, seconds)
             print(_describe(n, len(message_ids), message_id, row, seconds, live=args.live))
+            if stopped is not None:
+                print(f"stopped, infrastructure unavailable: {stopped}")
+                return 1
     finally:
         _summarise(tally, run_id, live=args.live)
 
@@ -142,12 +169,15 @@ def _summarise(tally: agent.RunTally, run_id: str, *, live: bool) -> None:
     # Built from the log, which is what undo reads (step 8 Q4).
     records, _ = logbook.read_all(config.LOG_PATH)
     try:
-        since, until = undo.window_for_run(records, run_id)
+        windows = undo.windows_for_run(records, run_id)
     except ValueError:
         print("  nothing was applied, so there is nothing to undo.")
         return
     print("  to undo this run (prints its plan; add --apply to act):")
-    print(f"    {undo.undo_command(since, until)}")
+    if len(windows) > 1:
+        print("  run these in order, newest first:")
+    for since, until in windows:
+        print(f"    {undo.undo_command(since, until)}")
 
 
 if __name__ == "__main__":

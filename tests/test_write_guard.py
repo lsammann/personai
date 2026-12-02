@@ -337,9 +337,30 @@ def test_only_allowed_callers_refer_to_classify_and_label():
     )
 
 
+def test_only_the_agent_sends_a_prebuilt_message_to_the_model():
+    """T2: another caller could reach the model with a body it picked itself."""
+    referring = {
+        name for name, tree in _scanned_files()
+        if refers_to(tree, "classify_user_message")
+    }
+    assert referring == {"app/classifier.py", AGENT}
+
+
 def test_every_listed_agent_caller_exists_and_calls_it():
     for path in CLASSIFY_AND_LABEL_CALLERS:
         source = ROOT / path
         assert source.exists(), f"remove {path} from CLASSIFY_AND_LABEL_CALLERS"
         assert refers_to(ast.parse(source.read_text()), "classify_and_label"), path
 
+
+def test_every_writer_script_takes_the_lock():
+    """A5: a writer script without the lock could run beside a live poller."""
+    writers = {
+        path for path in MODIFY_LABELS_CALLERS | CLASSIFY_AND_LABEL_CALLERS
+        if path.startswith("scripts/")
+    }
+    unlocked = [
+        path for path in sorted(writers)
+        if not refers_to(ast.parse((ROOT / path).read_text()), "held_if")
+    ]
+    assert not unlocked, f"writer scripts without runlock.held_if: {unlocked}"

@@ -482,9 +482,22 @@ is a plan, not a safety net.
 
 ## Phase 4 — Automation
 
-> Read `docs/BACKLOG.md` first. The real backlog is 18,668 messages, not the
-> ~3000 DESIGN.md assumes, which makes a single undifferentiated pass a
-> ~49-hour job. That document sizes three strategies; none is chosen.
+> **How it gets built: `docs/PHASE4_PLAN.md`, signed off 2026-11-23.** That
+> plan departs from this section in places, and its amendment log is the
+> record of each. The main departures:
+> - **Backfill strategy A** (process everything, newest first) was chosen
+>   from `docs/BACKLOG.md`'s three. At the measured 2.6-3 s a message it is
+>   about 17 hours, not 49.
+> - **Per-message `messages.modify`**, not `batchModify` bucketing.
+> - **A gate with no full dry-run backfill:** live batches of 50 with a stop
+>   rule, then uncapped nights with a review between them. The gate below is
+>   the original intent; the plan's Gate section is what runs.
+> - **The poll loop lives in `app/runner.py`**, not `app/agent.py`.
+> - **Cut 2026-12-02 (A13, ADR-0015):** the backfill and the poller are not
+>   built, and the backlog is deferred. The gate is one live batch of 50,
+>   reviewed by the human. The README Phase 6 planned is not owed by v1.
+>
+> The build list and gate below are kept as the original intent.
 
 **Goal:** it runs by itself over everything.
 
@@ -510,6 +523,10 @@ is a plan, not a safety net.
 
 ## Phase 5 — Webapp
 
+> **Superseded 2026-11-20 by `docs/LONGTERM_PLAN.md` stage S5 (React on Static Web Apps)**,
+> per `docs/adr/0005-v1-phases-superseded.md`. Kept as the record of the
+> original intent; not to be built as written.
+
 **Goal:** control and observability without a terminal.
 
 **Build:**
@@ -534,6 +551,10 @@ maintaining it through every change in Phases 3 and 4.
 ---
 
 ## Phase 6 — Ship it
+
+> **Superseded 2026-11-20 by `docs/LONGTERM_PLAN.md` stage S2 (Container Apps, deployed from Bicep)**,
+> per `docs/adr/0005-v1-phases-superseded.md`. Kept as the record of the
+> original intent; not to be built as written.
 
 - Login service (`systemd --user` on this machine) starting the server idle
 - `README.md`: setup from scratch, OAuth steps, the consent-screen

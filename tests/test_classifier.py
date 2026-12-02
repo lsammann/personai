@@ -235,6 +235,21 @@ def test_classify_sends_the_built_prompt_and_the_email():
     assert "payment due 15 October" in user["content"]
 
 
+def test_classify_user_message_sends_its_argument_verbatim():
+    """The agent builds the message first (A10), so this half must not rebuild it."""
+    captured = {}
+
+    def fake_urlopen(request, timeout=None):
+        captured["request"] = request
+        return FakeResponse(ollama_reply([entry("A", 1.0)]))
+
+    with patch("urllib.request.urlopen", fake_urlopen):
+        classifier.classify_user_message("From: x\nSubject: y\n\nbody", model="m")
+    system, user = json.loads(captured["request"].data)["messages"]
+    assert user["content"] == "From: x\nSubject: y\n\nbody"
+    assert system["content"] == classifier.system_prompt(classifier.DEFAULT_PROMPT_ID)
+
+
 def test_classify_returns_an_interpretation():
     result, _ = call(ollama_reply([entry("A", 0.9), entry("B", 0.1)]))
     assert result.category is Category.TO_ACTION

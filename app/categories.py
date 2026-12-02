@@ -152,6 +152,13 @@ def label_for(category: Category) -> str:
     return f"{LABEL_PREFIX}{category.value}"
 
 
+# Every hit is a re-file: the agent never sets a category beside Needs Review
+# (§3). `{}` is Gmail's OR, as in `undo.SWEEP_QUERY` (step 4 R6).
+REFILED_QUERY = (
+    f"{label_term(NEEDS_REVIEW)} "
+    f"{{{' '.join(label_term(label_for(c)) for c in Category)}}}"
+)
+
 # Every label the agent owns: the six categories plus the three operational
 # labels. Built from the names above, never retyped, so a renamed category or
 # a new stop label reaches setup_labels without a second edit.

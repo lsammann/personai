@@ -3,27 +3,29 @@
 `classify_and_label` is the agent's only job, and its order is the point
 (Phase 3 plan, §7 and the Step 7 section):
 
-  1. fetch               keep the label ids as `prior_labels`
+  1. fetch               the raw response; its label ids are `prior_labels`
   2. terminal state?     already Processed or Error -> None, nothing done
-  3. route               reply rule, then the allowlist, then the model
-  4. decide              `decision` owns the table; nothing here re-derives it
-  5. effective change    the decision against the labels the message has
-  6. modify              ONE atomic call, unless this is a dry run
-  7. log                 the row is appended AFTER the modify
+  3. parse               pure, so an exception here is the message's own
+  4. route               reply rule, then the allowlist, then the model
+  5. decide              `decision` owns the table; nothing here re-derives it
+  6. effective change    the decision against the labels the message has
+  7. modify              ONE atomic call, unless this is a dry run
+  8. log                 the row is appended AFTER the modify
 
 The reply rule runs before the allowlist so a `Re:` from an allowlisted
 promotional domain stays visible - the order the Phase 2 eval scored.
 
-**Failure is not low confidence** (CLAUDE.md). A Gmail error on one message
-or a classifier that gave no answer becomes a failure row: no labels, not
-even `Agent/Processed`, so the message retries next run. Errors that are
-about the whole mailbox - auth, any 403 (`gmail_client.Forbidden`) - are not
-caught and halt the run, as is anything else: a transport error, or a bug in
-this code. Catching `Exception` here would turn a bug into one quiet failure
-row per message (step 7 decision Q2).
+**Failure is not low confidence** (CLAUDE.md). A failure becomes a row with
+an error and no labels, not even `Agent/Processed`, so the message retries.
+Its `fault` says whose it was (Phase 4 §2): the message's, which counts
+toward dead-lettering, or the infrastructure's, which raises `Unavailable`
+after the row is written. Errors about the whole mailbox - auth, any 403
+(`gmail_client.Forbidden`) - halt the run, as does a bug anywhere outside the
+pure content calls (step 7 decision Q2, Phase 4 A10).
 
-Phase 3 never dead-letters: one failure never becomes `Agent/Error`, and
-nothing counts failures across runs. That is Phase 4.
+Two more writers share its checks: `dead_letter` applies `Agent/Error`
+alone, and `reconcile_needs_review` records a human's re-file. Counting
+failures towards a dead-letter is the caller's (Phase 4 §4).
 
 Around it, the run-level pieces a caller needs and Phase 4's poller will
 reuse (step 8): `queue_query` and `check_limit` say which messages a run may
@@ -38,6 +40,7 @@ rehearsal passed on 2026-11-03 (A1).
 from __future__ import annotations
 
 import time
+import traceback
 from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -46,14 +49,16 @@ from app import classifier, decision, gmail_client, logbook, prefilter
 from app.categories import (
     NEEDS_REVIEW,
     RECEIVED_ONLY,
+    REFILED_QUERY,
     REQUIRED_LABELS,
     STOP_LABELS,
     UNPROCESSED_TERMS,
     Category,
+    label_for,
 )
-from app.classifier import ClassifierError, Interpretation, OllamaError
+from app.classifier import Interpretation, NoCategoryLetter, OllamaError
 from app.config import Config
-from app.logbook import Action, Record, RunKind
+from app.logbook import Action, Fault, Record, RunKind
 
 # Waits between tries of a call that raised OllamaError: 4 retries after the
 # first attempt, 5 tries and 30 s in total (plan review, 2026-11-02; delays
@@ -81,6 +86,18 @@ PREFLIGHT_EMAIL = (
     "This message checks that the model loads and answers before a run.",
     "",
 )
+
+
+class Unavailable(Exception):
+    """Infrastructure failed after its retries; never counts toward dead-lettering (A7).
+
+    `record` is the failure row already written, or None where no row is
+    (step 4 Q2), so a caller can still tally it (R1).
+    """
+
+    def __init__(self, message: str, record: Record | None):
+        super().__init__(message)
+        self.record = record
 
 
 def queue_query(extra: str | None = None) -> str:
@@ -139,43 +156,59 @@ def classify_and_label(
 ) -> Record | None:
     """Classify one message, label it unless `dry_run`, and log the row.
 
-    Returns the row it appended, or None - with no write and no row - if the
-    message is already in a terminal state. The queue query excludes those,
-    but this function takes any id, and labelling one would put a second
-    category beside the first, or `Processed` beside `Error`. Checking here
-    makes the three-states rule a property of the writer, not only of the
-    query (step 7 Q4).
+    The processing seam of ADR-0005: it takes one id and runs it to
+    completion, so a queue consumer can call it as is. It returns the row it
+    appended, possibly a failure row, or None - with no write and no row - if
+    the message is already in a terminal state, which makes a second delivery
+    of the same message harmless. It raises only for run-level conditions:
+    `Unavailable` after an infrastructure failure's row, a mailbox-wide
+    error, or a bug.
+
+    The queue query excludes terminal messages, but this function takes any
+    id, and labelling one would put a second category beside the first, or
+    `Processed` beside `Error` (step 7 Q4).
 
     `ids_by_name` is `gmail_client.label_ids()` over `REQUIRED_LABELS`,
     resolved once per run by the caller. `dry_run` is a parameter rather than
     read from config, so the CLI's `--live` is the only thing that writes.
     """
-    missing = REQUIRED_LABELS - set(ids_by_name)
-    if missing:
-        raise ValueError(f"ids_by_name is missing labels: {sorted(missing)}")
-    names_by_id = {label_id: name for name, label_id in ids_by_name.items()}
+    names_by_id = _names_by_id(ids_by_name)
 
+    # Phase 3 step 7 Q3: no source is true before routing.
     row: dict = {
         "run_id": run_id, "run_kind": run_kind,
-        "message_id": message_id, "dry_run": dry_run,
+        "message_id": message_id, "dry_run": dry_run, "source": None,
     }
+    notes: list[str] = []
 
     try:
-        message = gmail_client.fetch(svc, message_id)
+        raw = gmail_client.fetch_raw(svc, message_id)
     except gmail_client.Forbidden:
         raise
     except gmail_client.GmailApiError as error:
-        # Routing was never reached, so there is no true source (Q3).
-        return _append(Record(**row, source=None, error=_error("fetch", error)))
+        fault = "message" if error.status in gmail_client.MESSAGE_FAULT_STATUSES else "infrastructure"
+        return _failed(row, "fetch", error, fault, notes)
 
-    if {ids_by_name[label] for label in STOP_LABELS} & set(message.label_ids):
+    prior = gmail_client.response_labels(raw)
+    prior_names = _prior_names(prior, names_by_id)
+    # Before parsing, so a dead-lettered message that cannot be parsed is
+    # still None on redelivery (step 4 Q1).
+    if _terminal(prior_names):
         return None
+    row["prior_labels"] = prior
+
+    try:
+        message = gmail_client.parse_message(raw)
+    except Exception as error:  # noqa: BLE001 - A10
+        notes.append(traceback.format_exc())
+        return _failed(row, "extract", error, "message", notes)
 
     row |= {
         "sender": message.sender, "subject": message.subject,
-        "prior_labels": message.label_ids,
+        "received": (None if message.internal_date == gmail_client.MISSING_INTERNAL_DATE
+                     else message.internal_date),
+        "thread_id": message.thread_id or None,
     }
-    notes: list[str] = []
     # The model's output and the thresholds that judged it. Added to the row
     # only once the label change has succeeded (or was not attempted).
     classified: dict = {}
@@ -194,9 +227,19 @@ def classify_and_label(
             "prompt_id": classifier.DEFAULT_PROMPT_ID, "body_chars": cfg.body_chars,
         }
         try:
-            result = _classify(message, cfg, notes)
-        except ClassifierError as error:
-            return _append(Record(**row, error=_error("classify", error), note=_note(notes)))
+            user_message = classifier.build_user_message(
+                message.sender, message.subject, message.text_plain, message.text_html,
+                cfg.body_chars,
+            )
+        except Exception as error:  # noqa: BLE001 - A10
+            notes.append(traceback.format_exc())
+            return _failed(row, "extract", error, "message", notes)
+        try:
+            result = _classify(user_message, cfg, notes)
+        except NoCategoryLetter as error:
+            return _failed(row, "classify", error, "message", notes)
+        except OllamaError as error:
+            return _failed(row, "classify", error, "infrastructure", notes)
         if result.missing_letters:
             notes.insert(0, f"missing letters: {', '.join(result.missing_letters)}")
         chosen = decision.decide(
@@ -210,31 +253,23 @@ def classify_and_label(
             "to_action_floor": cfg.to_action_floor,
         }
 
-    prior_names = [names_by_id[i] for i in message.label_ids if i in names_by_id]
     add, remove = decision.effective_change(chosen, prior_names)
 
-    labels_after = None
-    # After the terminal-state check every successful decision adds
-    # Processed (or Error), which cannot already be present, so this is
-    # non-empty whenever the decision is not a failure.
-    if not dry_run and (add or remove):
-        try:
-            labels_after = gmail_client.modify_labels(
-                svc, message.id,
-                add_ids=[ids_by_name[name] for name in add],
-                remove_ids=[ids_by_name[name] for name in remove],
-            )
-        except gmail_client.Forbidden:
-            raise
-        except gmail_client.GmailApiError as error:
-            # Probably nothing was applied. If a call that timed out had in
-            # fact landed, the message carries Processed with no applied
-            # row: the undo sweep reports it as an orphan, and this note says
-            # what it most likely received (Q6). The row keeps the shape of
-            # a failure - a row with an error is never also a classification.
-            category = chosen.category.value if chosen.category else "-"
-            notes.append(f"intended: {category}; {_describe(add, remove)}")
-            return _append(Record(**row, error=_error("modify", error), note=_note(notes)))
+    # Never an empty change: past the terminal-state check every decision
+    # adds Processed, which cannot already be present.
+    try:
+        labels_after = _modify(svc, message.id, add, remove, ids_by_name, dry_run=dry_run)
+    except gmail_client.Forbidden:
+        raise
+    except gmail_client.GmailApiError as error:
+        # Probably nothing was applied. If a call that timed out had in
+        # fact landed, the message carries Processed with no applied
+        # row: the undo sweep reports it as an orphan, and this note says
+        # what it most likely received (Q6). The row keeps the shape of
+        # a failure - a row with an error is never also a classification.
+        category = chosen.category.value if chosen.category else "-"
+        notes.append(f"intended: {category}; {_describe(add, remove)}")
+        return _failed(row, "modify", error, "infrastructure", notes)
 
     return _append(Record(
         **row,
@@ -247,18 +282,17 @@ def classify_and_label(
     ))
 
 
-def _classify(message: gmail_client.Message, cfg: Config, notes: list[str]) -> Interpretation:
-    """`classifier.classify`, retried on OllamaError only.
+def _classify(user_message: str, cfg: Config, notes: list[str]) -> Interpretation:
+    """`classifier.classify_user_message`, retried on OllamaError only.
 
     Retries are recorded in `notes` whether or not a try finally succeeds, so
     a slow or flaky Ollama is visible in the log, not only in the wall time.
     """
     for attempt, delay in enumerate((*OLLAMA_RETRY_DELAYS, None)):
         try:
-            result = classifier.classify(
-                message.sender, message.subject, message.text_plain, message.text_html,
+            result = classifier.classify_user_message(
+                user_message,
                 model=cfg.ollama_model,
-                body_chars=cfg.body_chars,
                 prompt_id=classifier.DEFAULT_PROMPT_ID,
                 timeout=CLASSIFY_TIMEOUT,
             )
@@ -274,6 +308,164 @@ def _classify(message: gmail_client.Message, cfg: Config, notes: list[str]) -> I
     raise AssertionError("unreachable: the last try either returns or raises")
 
 
+def dead_letter(
+    svc,
+    message_id: str,
+    reason: str,
+    *,
+    ids_by_name: Mapping[str, str],
+    run_id: str,
+    run_kind: RunKind,
+    dry_run: bool,
+) -> Record | None:
+    """Apply `Agent/Error` alone, keeping INBOX, and log a `dead_letter` row (§3).
+
+    Returns None, with no write and no row, for a message already terminal.
+    A `MESSAGE_FAULT_STATUSES` status reading its labels propagates as the
+    `GmailApiError` (R2, R3); any other Gmail error raises `Unavailable`
+    with no row written (Q2).
+    """
+    names_by_id = _names_by_id(ids_by_name)
+    try:
+        prior = gmail_client.labels_of(svc, message_id)
+    except gmail_client.Forbidden:
+        raise
+    except gmail_client.GmailApiError as error:
+        if error.status in gmail_client.MESSAGE_FAULT_STATUSES:
+            raise
+        raise Unavailable(_error("dead_letter", error), None) from error
+    prior_names = _prior_names(prior, names_by_id)
+    if _terminal(prior_names):
+        return None
+
+    add, remove = decision.effective_change(decision.decide_dead_letter(), prior_names)
+    try:
+        labels_after = _modify(svc, message_id, add, remove, ids_by_name, dry_run=dry_run)
+    except gmail_client.Forbidden:
+        raise
+    except gmail_client.GmailApiError as error:  # Q2: no row
+        raise Unavailable(_error("dead_letter", error), None) from error
+    return _append(Record(
+        run_id=run_id, run_kind=run_kind, message_id=message_id, dry_run=dry_run,
+        source="dead_letter", action=Action(add=add, remove=remove),
+        prior_labels=prior, labels_after=labels_after, note=reason,
+    ))
+
+
+def reconcile_needs_review(
+    svc, *, ids_by_name: Mapping[str, str], run_id: str, dry_run: bool,
+) -> tuple[list[Record], list[str]]:
+    """Remove `Needs Review` from each message the human re-filed, logging a
+    correction row for each (§3, A6).
+
+    Returns the rows written and the ids skipped as ambiguous, carrying two
+    or more category labels. A message whose labels read 404 or 400 is
+    skipped; any other Gmail error raises `Unavailable`, and rows already
+    written stay.
+    """
+    names_by_id = _names_by_id(ids_by_name)
+    try:
+        hits = gmail_client.search_ids(svc, REFILED_QUERY)
+    except gmail_client.Forbidden:
+        raise
+    except gmail_client.GmailApiError as error:
+        raise Unavailable(_error("reconcile", error), None) from error
+    if not hits:
+        return [], []
+
+    records, _ = logbook.read_all()
+    # T6: what the human overrode was a live model row that sent it to review.
+    originals = {
+        r.message_id: r for r in records
+        if r.source == "model" and not r.dry_run and NEEDS_REVIEW in r.action.add
+    }
+    by_label = {label_for(c): c for c in Category}
+
+    rows: list[Record] = []
+    ambiguous: list[str] = []
+    for message_id in hits:
+        try:
+            prior = gmail_client.labels_of(svc, message_id)
+        except gmail_client.Forbidden:
+            raise
+        except gmail_client.GmailApiError as error:
+            if error.status in gmail_client.MESSAGE_FAULT_STATUSES:  # step 4 C1
+                continue
+            raise Unavailable(_error("reconcile", error), None) from error
+        prior_names = _prior_names(prior, names_by_id)
+        filed = [by_label[name] for name in prior_names if name in by_label]
+        if NEEDS_REVIEW not in prior_names or not filed:
+            continue
+        if len(filed) > 1:
+            ambiguous.append(message_id)
+            continue
+
+        try:
+            labels_after = _modify(svc, message_id, (), (NEEDS_REVIEW,), ids_by_name,
+                                   dry_run=dry_run)
+        except gmail_client.Forbidden:
+            raise
+        except gmail_client.GmailApiError as error:  # Q2: no row
+            raise Unavailable(_error("reconcile", error), None) from error
+        original = originals.get(message_id)
+        copied = {"note": "no model row found"} if original is None else {
+            "original_category": original.category,
+            "original_confidence": original.confidence,
+            "original_run_id": original.run_id,
+            # T5: labels_of carries no content.
+            "sender": original.sender, "subject": original.subject,
+            "received": original.received, "thread_id": original.thread_id,
+        }
+        rows.append(_append(Record(
+            run_id=run_id, run_kind="poll", message_id=message_id, dry_run=dry_run,
+            source="correction", category=filed[0],
+            action=Action(remove=(NEEDS_REVIEW,)),
+            prior_labels=prior, labels_after=labels_after, **copied,
+        )))
+    return rows, ambiguous
+
+
+def _names_by_id(ids_by_name: Mapping[str, str]) -> dict[str, str]:
+    """id -> name, refusing a map that lacks any of `REQUIRED_LABELS`."""
+    missing = REQUIRED_LABELS - set(ids_by_name)
+    if missing:
+        raise ValueError(f"ids_by_name is missing labels: {sorted(missing)}")
+    return {label_id: name for name, label_id in ids_by_name.items()}
+
+
+def _prior_names(label_ids: Collection[str], names_by_id: Mapping[str, str]) -> list[str]:
+    """The names of the labels the agent knows; the rest are dropped."""
+    return [names_by_id[i] for i in label_ids if i in names_by_id]
+
+
+def _terminal(prior_names: Collection[str]) -> bool:
+    return bool(set(STOP_LABELS) & set(prior_names))
+
+
+def _modify(svc, message_id: str, add: Collection[str], remove: Collection[str],
+            ids_by_name: Mapping[str, str], *, dry_run: bool) -> tuple[str, ...] | None:
+    """Every agent label change: `modify_labels` by name, or None on a dry run.
+    Gmail errors propagate; each writer decides what one means."""
+    if dry_run:
+        return None
+    return gmail_client.modify_labels(
+        svc, message_id,
+        add_ids=[ids_by_name[name] for name in add],
+        remove_ids=[ids_by_name[name] for name in remove],
+    )
+
+
+def _failed(row: dict, stage: str, error: Exception, fault: Fault,
+            notes: list[str]) -> Record:
+    """Log a failure row and return it, raising `Unavailable` instead after
+    an infrastructure one (A7)."""
+    record = _append(Record(**row, error=_error(stage, error), fault=fault,
+                            note=_note(notes)))
+    if fault == "infrastructure":
+        raise Unavailable(record.error, record) from error
+    return record
+
+
 def _append(record: Record) -> Record:
     """Log the row - always the last thing done for a message - and return it."""
     logbook.append(record)
@@ -281,9 +473,7 @@ def _append(record: Record) -> Record:
 
 
 def _error(stage: str, error: Exception) -> str:
-    """`<stage>: <type>: <message>`. The stage lets Phase 4 choose which
-    failures count toward dead-lettering; a deleted message's 404 is not a
-    prompt the model always fails on."""
+    """`<stage>: <type>: <message>`, for a human; counting reads `fault` (A7)."""
     return f"{stage}: {type(error).__name__}: {error}"
 
 

@@ -18,8 +18,16 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import errno
+import http.client
+import os
+import socket
+import ssl
 
+import httplib2
 import pytest
+from google.auth.exceptions import RefreshError, TransportError
+from google.oauth2.credentials import Credentials
 from googleapiclient.errors import HttpError
 
 from app import gmail_client
@@ -37,7 +45,9 @@ from app.gmail_client import (
     fetch_raw,
     header,
     label_ids,
+    labels_of,
     modify_labels,
+    parse_message,
     search_ids,
 )
 from tests.fakes import (
@@ -320,6 +330,66 @@ def test_fetch_assembles_a_message_with_both_text_parts_and_no_preference():
     assert messages.get_calls[0]["format"] == "full"
 
 
+def full_response() -> dict:
+    payload = container(
+        "multipart/alternative",
+        leaf("text/plain", "plain body"),
+        leaf("text/html", "<p>html body</p>"),
+    )
+    payload["headers"] = [
+        {"name": "From", "value": "billing@octopus.energy"},
+        {"name": "Subject", "value": "Your bill"},
+    ]
+    return {
+        "id": "m1",
+        "threadId": "t1",
+        "labelIds": ["INBOX", "UNREAD"],
+        "internalDate": "1757462400000",
+        "payload": payload,
+    }
+
+
+def test_parse_message_needs_no_service_at_all():
+    """Pure, so the agent can count an exception raised here as the
+    message's own failure and never as a network one (Phase 4, A10 and E6)."""
+    message = parse_message(full_response())
+
+    assert message == Message(
+        id="m1",
+        thread_id="t1",
+        sender="billing@octopus.energy",
+        subject="Your bill",
+        internal_date=dt.datetime(2025, 9, 10, tzinfo=dt.UTC),
+        text_plain="plain body",
+        text_html="<p>html body</p>",
+        label_ids=("INBOX", "UNREAD"),
+    )
+
+
+def test_parse_message_refuses_a_response_without_an_id():
+    """Step 2 Q2: a made-up id is the one a modify would then be sent to."""
+    response = full_response()
+    del response["id"]
+    with pytest.raises(KeyError):
+        parse_message(response)
+
+
+def test_fetch_is_parse_message_over_fetch_raw():
+    service = FakeService(FakeMessages(message=full_response()))
+    assert fetch(service, "m1") == parse_message(fetch_raw(service, "m1"))
+
+
+def test_labels_of_asks_for_no_body_and_returns_the_ids():
+    messages = FakeMessages(message={"id": "m1", "labelIds": ["INBOX", "Label_2"]})
+
+    assert labels_of(FakeService(messages), "m1") == ("INBOX", "Label_2")
+    assert messages.get_calls == [{"userId": "me", "id": "m1", "format": "minimal"}]
+
+
+def test_labels_of_a_message_with_no_labels_is_empty():
+    assert labels_of(FakeService(FakeMessages(message={"id": "m1"})), "m1") == ()
+
+
 def test_service_without_credentials_raises_rather_than_returning_none(monkeypatch):
     """Distinct from a transient error: an expired refresh token fails
     identically on every retry and needs a human to re-consent."""
@@ -457,6 +527,178 @@ def test_jitter_is_equal_not_full_so_retries_span_the_window(monkeypatch):
     # Even with the jitter drawing its minimum, every wait is half the delay.
     assert slept == [0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
     assert sum(slept) > 30
+
+
+# --- transport and auth failures (Phase 4 step 2) -------------------------
+
+
+def oserror(code: int) -> OSError:
+    """An OSError as the socket layer raises it: errno first, so Python picks
+    the subclass (ConnectionResetError for ECONNRESET) or, for the
+    unreachable errnos, none at all."""
+    return OSError(code, os.strerror(code))
+
+
+# (error, transient?). Both directions in one table, so widening a rule
+# fails a negative row instead of passing silently (step 2 review, finding 10).
+TRANSPORT_CASES = [
+    # Transient: retried, then GmailApiError(status=None).
+    (TimeoutError("timed out"), True),
+    (oserror(errno.ECONNRESET), True),
+    (oserror(errno.ECONNREFUSED), True),
+    (oserror(errno.ENETUNREACH), True),  # the wifi drop: a PLAIN OSError
+    (oserror(errno.EHOSTUNREACH), True),
+    (oserror(errno.ENETDOWN), True),
+    (ssl.SSLEOFError("EOF occurred in violation of protocol"), True),
+    (socket.gaierror(socket.EAI_NONAME, "Name or service not known"), True),
+    (httplib2.ServerNotFoundError("Unable to find the server"), True),
+    (http.client.IncompleteRead(b"partial"), True),
+    (http.client.BadStatusLine("garbage"), True),
+    (http.client.RemoteDisconnected("closed without response"), True),
+    (http.client.CannotSendRequest(), True),  # an ImproperConnectionState
+    # A refresh's network failure, wrapped by google_auth_httplib2.
+    (TransportError(httplib2.ServerNotFoundError("token host")), True),
+    (TransportError(http.client.RemoteDisconnected("closed")), True),
+    # Not transient: a bug or a misconfiguration, raised untouched.
+    (FileNotFoundError(errno.ENOENT, "no CA bundle"), False),
+    (PermissionError(errno.EACCES, "denied"), False),
+    (oserror(errno.EINVAL), False),
+    (ssl.SSLCertVerificationError("certificate verify failed"), False),
+    (httplib2.RedirectLimit("too many redirects", None, None), False),
+    (httplib2.RelativeURIError("Only absolute URIs are allowed"), False),
+    (http.client.InvalidURL("bad url"), False),
+    (http.client.LineTooLong("header line"), False),
+    # The same, wrapped during a refresh (finding 1).
+    (TransportError(httplib2.RelativeURIError("bad token_uri")), False),
+    (TransportError(http.client.InvalidURL("bad token_uri")), False),
+    (TransportError("a message, not an exception"), False),
+    (TransportError(), False),
+]
+TRANSIENT = [error for error, transient in TRANSPORT_CASES if transient]
+NOT_TRANSIENT = [error for error, transient in TRANSPORT_CASES if not transient]
+
+
+def case_id(error: BaseException) -> str:
+    cause = error.args[0] if isinstance(error, TransportError) and error.args else None
+    name = type(error).__name__
+    if isinstance(cause, BaseException):
+        return f"{name}({type(cause).__name__})"
+    if isinstance(error, OSError) and error.errno and type(error) is OSError:
+        return f"OSError({errno.errorcode[error.errno]})"
+    return name
+
+
+@pytest.mark.parametrize("error, transient", TRANSPORT_CASES,
+                         ids=[case_id(e) for e, _ in TRANSPORT_CASES])
+def test_transient_judges_each_case(error, transient):
+    assert gmail_client._transient(error) is transient
+
+
+def test_every_transient_rule_has_a_positive_case_and_every_family_a_negative():
+    """A type or errno added without a case fails here. With the negative
+    rows above, so does widening a rule to a whole family."""
+    for kind in gmail_client.TRANSIENT_TYPES:
+        assert any(isinstance(error, kind) for error in TRANSIENT), kind
+    for code in gmail_client.UNREACHABLE_ERRNOS:
+        assert any(type(e) is OSError and e.errno == code for e in TRANSIENT), code
+    for family in gmail_client.TRANSPORT_FAMILIES:
+        assert any(isinstance(error, family) for error in NOT_TRANSIENT), family
+
+
+@pytest.mark.parametrize("error", TRANSIENT, ids=case_id)
+def test_a_transient_failure_is_retried_until_it_succeeds(error):
+    request = FlakyRequest(error, failures=2)
+    assert gmail_client._execute(request) == {"messages": []}
+    assert request.attempts == 3
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timed out"), oserror(errno.ENETUNREACH)],
+                         ids=case_id)
+def test_a_transient_failure_that_outlasts_the_backoff_has_no_status(error):
+    """status=None is what the agent will read as infrastructure (step 4):
+    the run or cycle ends and the message is not blamed."""
+    request = FlakyRequest(error, failures=99)
+    with pytest.raises(GmailApiError) as raised:
+        gmail_client._execute(request)
+
+    assert request.attempts == gmail_client.MAX_ATTEMPTS
+    assert raised.value.status is None
+    assert not isinstance(raised.value, Forbidden)
+    assert raised.value.__cause__ is error
+    assert str(raised.value).startswith(type(error).__name__)
+
+
+@pytest.mark.parametrize("error", NOT_TRANSIENT, ids=case_id)
+def test_a_failure_that_is_not_transient_propagates_untouched_at_once(error):
+    """Findings 8 and 9: retrying these and calling them infrastructure
+    would hide a bug or a misconfiguration behind an outage."""
+    request = FlakyRequest(error, failures=1)
+    with pytest.raises(type(error)) as raised:
+        gmail_client._execute(request)
+
+    assert raised.value is error
+    assert request.attempts == 1
+
+
+def test_a_rejected_refresh_is_not_authenticated_at_once():
+    """An expired or revoked refresh token (`invalid_grant`, seen live on
+    2026-11-24) fails the same way every time. Retrying it would spend a
+    minute and then report an outage that needs a re-consent."""
+    error = RefreshError("invalid_grant: Token has been expired or revoked.")
+    request = FlakyRequest(error, failures=99)
+    with pytest.raises(NotAuthenticated) as raised:
+        gmail_client._execute(request)
+
+    assert request.attempts == 1
+    assert raised.value.__cause__ is error
+
+
+def test_a_retryable_refresh_failure_is_an_outage_at_once():
+    """google-auth has already retried it; a second round of retries here
+    would multiply the token requests (finding 7). Infrastructure, not
+    re-consent: from step 4 the cycle ends and the next one tries again."""
+    error = RefreshError("server_error: try again later", retryable=True)
+    request = FlakyRequest(error, failures=99)
+    with pytest.raises(GmailApiError) as raised:
+        gmail_client._execute(request)
+
+    assert request.attempts == 1
+    assert raised.value.status is None
+    assert raised.value.__cause__ is error
+
+
+def test_not_authenticated_is_not_a_gmail_api_error():
+    """The agent catches GmailApiError into a failure row per message. An
+    expired token must get past that and stop the process."""
+    assert not issubclass(NotAuthenticated, GmailApiError)
+
+
+def test_transport_retries_are_counted_and_use_the_same_backoff(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr(gmail_client.time, "sleep", slept.append)
+    monkeypatch.setattr(gmail_client.random, "uniform", lambda _, high: high)
+    monkeypatch.setattr(gmail_client, "retry_count", 0)
+
+    request = FlakyRequest(TimeoutError("timed out"), failures=99)
+    with pytest.raises(GmailApiError):
+        gmail_client._execute(request)
+
+    assert slept == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+    assert gmail_client.retry_count == gmail_client.MAX_ATTEMPTS - 1
+
+
+def test_the_service_transport_has_a_timeout_so_a_stall_becomes_an_error():
+    """Finding 4 of the step 2 section: a hung connection must end as
+    TimeoutError (retried) rather than block an unattended poller forever.
+
+    Checks the Http object `service()` actually builds, not a fresh
+    `build_http()` (review finding 9). That means reading googleapiclient's
+    private attributes, accepted in a test whose only job is to pin a library
+    property. Builds offline: the discovery document ships with the library.
+    """
+    svc = gmail_client.service(Credentials(token="not-used"))
+    timeout = svc._http.http.timeout
+    assert timeout is not None and timeout > 0
 
 
 # --- labels ----------------------------------------------------------------

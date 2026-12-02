@@ -11,7 +11,6 @@ import pytest
 
 from app import undo
 from app.categories import (
-    AGENT_LABELS,
     ERROR,
     INBOX,
     NEEDS_REVIEW,
@@ -19,38 +18,9 @@ from app.categories import (
     Category,
     label_for,
 )
-from app.logbook import Action, Record
+from tests.undo_rows import IDS, RECEIPTS, TO_ACTION, WINDOW, archived_receipt, ids, row
 
 NOW = dt.datetime(2026, 11, 3, 15, 0, tzinfo=dt.UTC)
-IDS = {name: f"Label_{n}" for n, name in enumerate(sorted(AGENT_LABELS), start=2)}
-IDS[INBOX] = INBOX
-RECEIPTS, TO_ACTION = label_for(Category.RECEIPTS), label_for(Category.TO_ACTION)
-
-
-def ids(*names):
-    return {IDS[name] for name in names}
-
-
-def row(*, at="2026-11-03T14:00Z", add=(), remove=(), prior=(INBOX, "UNREAD"),
-        after=None, message_id="m1", dry_run=False, error=None):
-    return Record(
-        timestamp=dt.datetime.fromisoformat(at), run_id="r", run_kind="manual",
-        message_id=message_id, source="model", action=Action(add=add, remove=remove),
-        prior_labels=prior, labels_after=after, dry_run=dry_run, error=error,
-    )
-
-
-def archived_receipt(**overrides):
-    """M1's row: filed as Receipts, taken out of the inbox."""
-    fields = {"add": (PROCESSED, RECEIPTS), "remove": (INBOX,),
-              "after": ("UNREAD", IDS[PROCESSED], IDS[RECEIPTS])}
-    return row(**(fields | overrides))
-
-
-WINDOW = undo.Window(
-    dt.datetime(2026, 11, 3, 13, 0, tzinfo=dt.UTC),
-    dt.datetime(2026, 11, 3, 15, 0, tzinfo=dt.UTC),
-)
 
 
 # --- parse_window -----------------------------------------------------------
@@ -117,8 +87,8 @@ def test_rows_for_one_message_are_grouped_oldest_first():
     {"add": ("STARRED",)},                             # touches a non-agent label
 ])
 def test_a_row_undo_cannot_invert_stops_selection(action):
-    """Phase 4's reconciliation will produce rows like the first. Undo must
-    refuse loudly rather than guess at their inverse."""
+    """Only a correction may remove an Agent/ label. Undo must refuse any
+    other such row loudly rather than guess at its inverse."""
     with pytest.raises(undo.UnexpectedRow):
         undo.select([row(**action)], WINDOW)
 
@@ -151,7 +121,9 @@ def test_m2_a_refile_is_stripped_and_reported_as_stray():
 
 
 def test_m3_error_alone_is_removed():
-    result = plan([row(add=(ERROR,))], {INBOX, IDS[ERROR]})
+    """If select skipped dead-letter rows, Agent/Error would never come off."""
+    dead = row(source="dead_letter", category=None, add=(ERROR,))
+    result = plan(undo.select([dead], WINDOW)["m1"], {INBOX, IDS[ERROR]})
     assert result.remove_ids == (IDS[ERROR],)
     assert result.add_ids == ()
 
@@ -308,7 +280,63 @@ def test_m5_verifies_staying_archived():
     assert check([archived], before, {"UNREAD", INBOX})   # wrongly un-archived
 
 
-# --- window_for_run and undo_command (step 8 decision Q4) --------------------
+# --- corrections, Trash and Spam (Phase 4 step 6) -----------------------------
+
+def review_row():
+    """A model row sent to Needs Review, kept in the inbox."""
+    return row(add=(NEEDS_REVIEW, PROCESSED),
+               after=(INBOX, "UNREAD", *ids(NEEDS_REVIEW, PROCESSED)))
+
+
+def correction():
+    """Reconciliation's row: the human filed it as To Action."""
+    return row(source="correction", category=Category.TO_ACTION,
+               at="2026-11-03T14:30Z",
+               remove=(NEEDS_REVIEW,),
+               prior=(INBOX, "UNREAD", *ids(NEEDS_REVIEW, PROCESSED, TO_ACTION)),
+               after=(INBOX, "UNREAD", *ids(PROCESSED, TO_ACTION)))
+
+
+def test_a_refile_with_its_original_row_is_a_full_revert():
+    """Without the exclusion, the correction raises UnexpectedRow."""
+    rows = undo.select([review_row(), correction()], WINDOW)["m1"]
+    result = plan(rows, {INBOX, "UNREAD", *ids(PROCESSED, TO_ACTION)})
+    assert set(result.remove_ids) == ids(PROCESSED, TO_ACTION)
+    assert result.add_ids == ()
+
+
+def test_gate_step_6_model_row_then_correction_then_undo_verifies():
+    """Without this, undo could un-archive a re-filed message the reader archived."""
+    rows = undo.select([review_row(), correction()], WINDOW)["m1"]
+    before = {"UNREAD", *ids(PROCESSED, TO_ACTION)}
+    result = plan(rows, before)
+    after = (before | set(result.add_ids)) - set(result.remove_ids)
+    assert after == {"UNREAD"}
+    assert check(rows, before, after) == []
+
+
+def test_a_correction_alone_selects_nothing():
+    """E3: undo reverses the agent, not the human's re-file."""
+    assert undo.select([correction()], WINDOW) == {}
+
+
+def test_a_correction_does_not_explain_an_orphan():
+    """A message whose original row was never logged must still be reported."""
+    assert undo.orphans({"m1"}, [correction()]) == {"m1"}
+
+
+@pytest.mark.parametrize("bin_label", ["TRASH", "SPAM"])
+def test_a_trashed_or_spam_message_stays_out_of_the_inbox(bin_label):
+    """Phase 4 step 6 R5: without it, undo would put binned mail back in the inbox."""
+    before = {bin_label, "UNREAD", *ids(PROCESSED, RECEIPTS)}
+    result = plan([archived_receipt()], before)
+    assert set(result.remove_ids) == ids(PROCESSED, RECEIPTS)
+    assert result.add_ids == ()
+    assert check([archived_receipt()], before, {bin_label, "UNREAD"}) == []
+    assert check([archived_receipt()], before, {bin_label, "UNREAD", INBOX})
+
+
+# --- windows_for_run and undo_command (step 8 decision Q4) --------------------
 
 def run_row(at, *, run_id="run-a", message_id="m1", **overrides):
     """An applied row of one run, at an exact time."""
@@ -324,7 +352,7 @@ RUN = [
 
 
 def test_the_window_parses_and_selects_every_applied_row_of_the_run():
-    since, until = undo.window_for_run(RUN, "run-a")
+    [(since, until)] = undo.windows_for_run(RUN, "run-a")
     window = undo.parse_window(since, until, now=NOW)
     assert set(undo.select(RUN, window)) == {"m1", "m2", "m3"}
 
@@ -332,19 +360,19 @@ def test_the_window_parses_and_selects_every_applied_row_of_the_run():
 def test_the_window_is_whole_seconds_around_the_rows():
     """Floored to the second at the start; the latest floored plus one,
     because --until is exclusive."""
-    assert undo.window_for_run(RUN, "run-a") == ("2026-11-03T14:05:09Z", "2026-11-03T14:08:00Z")
+    assert undo.windows_for_run(RUN, "run-a") == [("2026-11-03T14:05:09Z", "2026-11-03T14:08:00Z")]
 
 
 def test_a_row_exactly_on_a_second_is_inside_the_window():
     rows = [run_row("2026-11-03T14:05:09+00:00")]
-    since, until = undo.window_for_run(rows, "run-a")
+    [(since, until)] = undo.windows_for_run(rows, "run-a")
     window = undo.parse_window(since, until, now=NOW)
     assert window.contains(rows[0].timestamp)
 
 
 def test_an_offset_timestamp_is_converted_to_utc():
     rows = [run_row("2026-11-03T15:05:09+01:00")]
-    assert undo.window_for_run(rows, "run-a")[0] == "2026-11-03T14:05:09Z"
+    assert undo.windows_for_run(rows, "run-a")[0][0] == "2026-11-03T14:05:09Z"
 
 
 def test_rows_that_changed_nothing_or_belong_elsewhere_do_not_set_the_bounds():
@@ -353,19 +381,58 @@ def test_rows_that_changed_nothing_or_belong_elsewhere_do_not_set_the_bounds():
         run_row("2026-11-03T13:30:00+00:00", dry_run=True, after=None),
         run_row("2026-11-03T14:30:00+00:00", add=(), remove=(), after=None, error="classify: x"),
     ]
-    assert undo.window_for_run(RUN + others, "run-a") == (
-        "2026-11-03T14:05:09Z", "2026-11-03T14:08:00Z"
-    )
+    assert undo.windows_for_run(RUN + others, "run-a") == [
+        ("2026-11-03T14:05:09Z", "2026-11-03T14:08:00Z")
+    ]
 
 
 @pytest.mark.parametrize("rows", [
     [],
     [run_row("2026-11-03T14:00:00+00:00", dry_run=True, after=None)],
     [run_row("2026-11-03T14:00:00+00:00", run_id="run-b")],
-], ids=["no rows", "dry run only", "another run"])
+    [correction().model_copy(update={"run_id": "run-a"})],
+], ids=["no rows", "dry run only", "another run", "correction only"])
 def test_a_run_with_nothing_applied_has_no_window(rows):
     with pytest.raises(ValueError, match="no applied rows"):
-        undo.window_for_run(rows, "run-a")
+        undo.windows_for_run(rows, "run-a")
+
+
+LONG_RUN = [
+    run_row("2026-11-01T10:00:00.300+00:00", message_id="first"),
+    run_row("2026-11-02T09:59:59.500+00:00", message_id="half a second before"),
+    run_row("2026-11-02T10:00:00+00:00", message_id="on the boundary"),
+    run_row("2026-11-02T20:00:00+00:00", message_id="last"),
+]
+
+
+def test_a_run_over_24_hours_gives_pieces_parse_window_accepts():
+    """A piece over MAX_WINDOW would print a command undo_run.py refuses."""
+    for since, until in undo.windows_for_run(LONG_RUN, "run-a"):
+        undo.parse_window(since, until, now=NOW)
+
+
+def test_every_applied_row_of_a_long_run_is_in_exactly_one_piece():
+    """A row missed between pieces would never be undone."""
+    pieces = undo.windows_for_run(LONG_RUN, "run-a")
+    windows = [undo.Window(*map(dt.datetime.fromisoformat, piece)) for piece in pieces]
+    for record in LONG_RUN:
+        assert sum(w.contains(record.timestamp) for w in windows) == 1, record.message_id
+
+
+def test_pieces_come_back_newest_first():
+    """Phase 4 step 6 R8: oldest first can give a false mismatch across two pieces."""
+    assert undo.windows_for_run(LONG_RUN, "run-a") == [
+        ("2026-11-02T10:00:00Z", "2026-11-02T20:00:01Z"),
+        ("2026-11-01T10:00:00Z", "2026-11-02T10:00:00Z"),
+    ]
+
+
+def test_a_span_of_exactly_24_hours_is_one_piece():
+    """A wrong boundary could split an exact 24 h run or never finish."""
+    rows = [run_row("2026-11-01T10:00:00+00:00"), run_row("2026-11-02T09:59:59+00:00")]
+    assert undo.windows_for_run(rows, "run-a") == [
+        ("2026-11-01T10:00:00Z", "2026-11-02T10:00:00Z")
+    ]
 
 
 def test_the_undo_command_is_plan_only():

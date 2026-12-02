@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Refuse a commit that stages anything under data/ or adds a token-shaped value (Q8, G5)."""
+
+import re
+import subprocess
+import sys
+
+SECRET_SHAPES = {
+    "Google client secret": re.compile(r"GOCSPX-[\w-]{10,}"),
+    "Google refresh token": re.compile(r"1//[\w-]{20,}"),
+    "Google access token": re.compile(r"ya29\.[\w-]{20,}"),
+    "OAuth secret in JSON": re.compile(r'"(refresh_token|client_secret)"\s*:\s*"[^"]{20,}"'),
+}
+
+
+def refusals(staged: list[str], added: list[str]) -> list[str]:
+    """One message per reason to refuse; the matched value itself is never printed."""
+    found = [f"stages {p}: nothing under data/ is committed" for p in staged
+             if p == "data" or p.startswith("data/")]
+    for name, shape in SECRET_SHAPES.items():
+        if any(shape.search(line) for line in added):
+            found.append(f"adds a line shaped like a {name}")
+    return found
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(["git", *args], capture_output=True, text=True,
+                          errors="replace", check=True).stdout
+
+
+def main() -> None:
+    staged = [p for p in _git("diff", "--cached", "--name-only", "-z",
+                              "--diff-filter=ACMR").split("\0") if p]
+    added = [line[1:] for line in _git("diff", "--cached", "-U0").splitlines()
+             if line.startswith("+") and not line.startswith("+++")]
+    found = refusals(staged, added)
+    for reason in found:
+        print(f"pre-commit: {reason}", file=sys.stderr)
+    sys.exit(1 if found else 0)
+
+
+if __name__ == "__main__":
+    main()

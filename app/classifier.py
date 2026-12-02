@@ -498,16 +498,27 @@ def classify(
     Both are recorded in the eval run manifest, because a prediction is only
     comparable to another made under the same pair.
     """
+    return classify_user_message(
+        build_user_message(sender, subject, text_plain, text_html, body_chars),
+        model=model, prompt_id=prompt_id, order=order, url=url, timeout=timeout,
+    )
+
+
+def classify_user_message(
+    user_message: str,
+    *,
+    model: str,
+    prompt_id: str = DEFAULT_PROMPT_ID,
+    order: tuple[Category, ...] = DEFAULT_ORDER,
+    url: str = OLLAMA_URL,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> Interpretation:
+    """`classify` from a message `build_user_message` already built: the Ollama half (T2, A10)."""
     payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt(prompt_id, order)},
-            {
-                "role": "user",
-                "content": build_user_message(
-                    sender, subject, text_plain, text_html, body_chars
-                ),
-            },
+            {"role": "user", "content": user_message},
         ],
         "stream": False,
         "logprobs": True,

@@ -56,6 +56,41 @@ class FakeMessages:
         return FakeExecutable({"id": kwargs["id"], "labelIds": ["Label_2", "Label_6"]})
 
 
+class FakeMailbox:
+    """Messages held per id: `get` answers with each one's current state and
+    `modify` changes it, so a second call sees the first one's write (R8).
+
+    `list` answers with `hits`, the ids a query matched. `failing` maps an id
+    to the request its `get` returns instead, so one message can fail.
+    """
+
+    def __init__(self, messages: dict[str, dict], *, hits=(), failing=None):
+        self.messages = {message_id: dict(m) for message_id, m in messages.items()}
+        self._hits = list(hits)
+        self._failing = dict(failing or {})
+        self.list_calls: list[dict] = []
+        self.get_calls: list[dict] = []
+        self.modify_calls: list[dict] = []
+
+    def list(self, **kwargs):
+        self.list_calls.append(kwargs)
+        return FakeExecutable({"messages": [{"id": i, "threadId": "t"} for i in self._hits]})
+
+    def get(self, **kwargs):
+        self.get_calls.append(kwargs)
+        if kwargs["id"] in self._failing:
+            return self._failing[kwargs["id"]]
+        return FakeExecutable(dict(self.messages[kwargs["id"]]))
+
+    def modify(self, **kwargs):
+        self.modify_calls.append(kwargs)
+        message = self.messages[kwargs["id"]]
+        body = kwargs["body"]
+        labels = (set(message["labelIds"]) | set(body["addLabelIds"])) - set(body["removeLabelIds"])
+        message["labelIds"] = sorted(labels)
+        return FakeExecutable({"id": kwargs["id"], "labelIds": message["labelIds"]})
+
+
 class FakeLabels:
     def __init__(self, existing: dict[str, str] | None = None):
         self._existing = dict(existing or {})
@@ -94,9 +129,10 @@ class FakeService:
 class FakeHttpResponse:
     """The two attributes HttpError reads.
 
-    A stub rather than httplib2.Response: httplib2 is a transitive dependency
-    of google-api-python-client, not one this project declares, and reaching
-    through to it in tests would make an undeclared package load-bearing.
+    A stub rather than httplib2.Response, because HttpError needs nothing
+    more. httplib2 is declared since Phase 4 step 2, but only so `gmail_client`
+    can catch `ServerNotFoundError`; nothing here needs to build its
+    responses.
     """
 
     def __init__(self, status: int):

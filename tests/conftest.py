@@ -26,6 +26,7 @@ def isolate_data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "LOG_PATH", tmp_path / "classifications.jsonl")
     monkeypatch.setattr(logbook, "LOG_PATH", tmp_path / "classifications.jsonl")
+    monkeypatch.setattr(config, "LOCK_PATH", tmp_path / "agent.lock")
     # Module-level config cache leaks between tests otherwise.
     monkeypatch.setattr(config, "_config", None)
     auth._pending_flows.clear()

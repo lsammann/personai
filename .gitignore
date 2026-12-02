@@ -17,3 +17,7 @@ __pycache__/
 
 # Coverage (measured ad hoc, not a dependency)
 .coverage
+
+# Claude Code: per-user settings and raw review output
+.claude/settings.local.json
+.claude/reviews/

@@ -58,6 +58,61 @@ project exists to solve.
 2023 is only 1,578 messages. This matters because it limits how much a date
 cutoff can buy: trimming to one year still leaves a third of the mail.
 
+## Re-measured 2026-11-24 (Phase 4 step 1)
+
+Counted read-only with `gmail_client.count` over the backfill's own queue,
+`agent.queue_query()`, rather than by re-running `spike_gmail.py`. That query
+is:
+
+```
+-in:sent -in:drafts -in:chats -label:"Agent/Processed" -label:"Agent/Error"
+```
+
+Year buckets are `after:Y/01/01 before:Y+1/01/01` appended to that query.
+These are date strings in the account's timezone, the same boundaries as the
+September table, so the two are directly comparable. The backfill summary's
+Needs Review by year uses `received` (UTC), so it can differ from these by a
+few messages either side of each New Year.
+
+| | 2026-09-08 | 2026-11-24 | Change |
+|---|---|---|---|
+| **Backfill queue** | 18,668 | **20,317** | +1,649 |
+| — in the inbox | 16,976 | 18,625 | +1,649 |
+| — already archived | 1,692 | 1,692 | 0 |
+| Received mail already `Processed` or `Error` | — | 0 | |
+
+```
+2026   6,236   (+1,649)
+2025   5,441   unchanged
+2024   4,960   unchanged
+2023   2,102   unchanged
+2022     902   unchanged
+2021     446   unchanged
+2020     228   unchanged
+2019       2   unchanged
+pre-2019   0
+sum   20,317   = queue total
+```
+
+What it shows:
+- **2019-2025 are identical to September's, message for message.** Nothing old has been deleted,
+  and the queue query counts exactly what the September survey counted.
+- **All the growth is new mail, and all of it stayed in the inbox.** The
+  archived figure has not moved since September, so no Gmail filter has
+  archived anything since then. The ~1,700 already-archived messages the
+  backfill takes are the same 1,692.
+- **Nothing is in a terminal state.** The undo of Phase 3's one live run left
+  no `Agent/Processed` or `Agent/Error` behind, and the backfill starts from a
+  clean mailbox.
+- **The arrival rate is a little higher than assumed.** 1,649 messages in
+  77 days is about **21 a day**, against the ~18 a day estimated for 2026 in
+  September. Across 2026 to date it is 6,236 in 328 days, about 19 a day.
+- **One full pass:** about 16.4 h at the 2.9 s a message measured at Phase 3
+  gate step 2, or 22.0 h at step 3's 3.9 s. That is still inside the Phase 4
+  plan's 16-22 h. The already-archived part is about 1.4 h.
+
+No retries were needed: about 90 `messages.list` calls, unpaced.
+
 ## Ongoing rate — not a problem
 
 4,587 messages in ~250 days of 2026 is about **18 a day**. At the projected
@@ -433,6 +488,12 @@ the window — so it is not a per-minute burst limit, and reacting to it does
 not work. Pacing does: 250 fetches at a 0.5s delay completed with zero
 retries.
 
+Measured again for undo on 2026-11-30 (Phase 4 step 6): 300
+`labels_of` reads at the same 0.5 s delay, zero retries. The call itself
+averages 0.365 s, so a paced read takes 0.865 s, and a pass over 12,000
+messages is about 173 minutes. Undo paces its modifies too. No modify has been
+timed.
+
 `gmail_client.throttle()` is opt-in rather than built into `fetch()`, because
 the labelling CLI fetches one message per human decision, roughly every thirty
 seconds, and would gain nothing from sleeping. **Anything that prefetches in
@@ -456,6 +517,39 @@ The Phase 4 poller cannot work that way: a wifi blip would stop it. It needs
 a decision, at minimum on retrying these in `_execute` and on whether one
 halts a cycle or only skips the message. Catching them means naming the HTTP
 library underneath (`httplib2`), which the project uses without declaring.
+
+**Addressed by Phase 4 step 2** (`docs/PHASE4_PLAN.md` → Step 2
+implementation). Transient transport errors are retried in `_execute`, and
+what survives becomes `GmailApiError(status=None)`. `httplib2` is declared to
+catch its one transient class, `ServerNotFoundError`.
+
+## Undeclared direct dependencies — `google-auth` and `requests`
+
+Found 2026-11-24, while planning Phase 4 step 2. Two packages the code relies
+on directly appear nowhere in `pyproject.toml`. They are installed only
+because something declared happens to pull them in:
+
+- **`google-auth`** is imported by name in `app/auth.py`, `app/gmail_client.py`
+  and `tests/test_agent.py` (`google.auth.exceptions`,
+  `google.auth.transport.requests`, `google.oauth2.credentials`). It arrives
+  through `google-auth-oauthlib` and `google-api-python-client`.
+- **`requests`** is never imported by name, but `app/auth.py` uses
+  `google.auth.transport.requests.Request` to refresh the token, and that
+  module needs `requests`. `google-auth` treats it as an optional extra and
+  does not require it. Here it arrives through `google-auth-oauthlib` →
+  `requests-oauthlib` → `requests`.
+
+Both are invisible today. They would break if `google-auth-oauthlib` ever
+dropped `requests-oauthlib`, or if the OAuth flow were replaced. `requests`
+breaks at the first token refresh, with an `ImportError` raised from
+`auth.py`. This is the same issue `httplib2` had before step 2, and it
+predates Phase 4.
+
+The likely fix is to declare `google-auth[requests]`: `google-auth`, plus the
+extra that names the transport `auth.py` actually uses. It needs its own
+justification under `CLAUDE.md`'s dependency rule, which this note does not
+attempt. Not fixed in step 2, by decision (2026-11-24), to keep that step to
+§1.
 
 ## `categories.py` holds more than categories
 
@@ -673,6 +767,83 @@ rather than a re-score.
 
 **Worth doing only with a pre-registered guard**, as every late Phase 2 variant
 was, and against a fresh holdout — the existing one is spent.
+
+## Deferred from Phase 4 by A13 (2026-12-02)
+
+Phase 4 ended at one live batch of 50 (ADR-0015). Recorded here so nothing
+that was cut is lost. Each needs its own plan before it is built.
+
+- **The backlog:** about 20,000 messages, measured 2026-11-24 above. It runs
+  locally whenever it runs. The design is in `docs/PHASE4_PLAN.md` §4 and
+  §6, with its gate (the nights, the tripwire and the undo check).
+- **The poller** (§7), `double_filed` and automatic reconciliation. Until
+  one exists, the human removes `Needs Review` when re-filing.
+- **Failure counting and automatic dead-lettering.** A failed message is
+  retried on the next run. `agent.dead_letter` and
+  `agent.reconcile_needs_review` exist but have no production caller and
+  have never run on real mail. Rehearse before the first live caller.
+- **`fault_of`:** one place deciding whose fault an error is (step 4 code
+  review).
+- **`review_run.py` for runs with several rows per message**, with the
+  `--archived`, `--sample` and `--replied` options (§11).
+- **A test that `run_pass.py` prints every undo window** (step 6 C2).
+- **Startup auth (step 2 C6):** a temporary outage at startup may be
+  reported as "re-consent". For a run by hand, that costs a retry.
+- **`DESIGN.md` amendments** planned for steps 7 and 8 (A3, A6, A7, A9,
+  A10). Until they are made, those `DESIGN.md` sections describe the
+  original design, and the Phase 4 amendment log records the differences.
+- **`agent.LIVE_LIMIT_CAP`'s comment** says Phase 4 removes the cap. A13
+  kept it.
+
+## Security alerts and followed tickets — labelling rules not in the prompt
+
+Found 2026-12-02, reviewing Phase 4's live batch of 50. A new-device sign-in
+alert from a streaming service went to Needs Review at 0.39 confidence. That
+outcome is safe, because it stays in the inbox, but the answer was not
+confident.
+
+The labelling rules already decide it. `docs/PHASE2_PLAN.md` → labelling
+rules treats security notifications as `To Action` as a class: a new-device
+sign-in, a changed password, an added recovery email, 2FA disabled, "was
+this you?". The current prompt (`v9b-bookings`) does not say so. Nothing in
+`app/classifier.py`'s prompts mentions security or sign-ins.
+
+**A second rule, the same gap.** On 2026-12-02 the human added a labelling
+rule: tickets for one act or event you follow or belong to are `To Action`.
+That covers member presales and ticket alerts for followed artists, but
+not multi-show newsletters (`docs/PHASE2_PLAN.md` → labelling rules). In
+Phase 4's gate, an AFL member presale (0.86) and a Spotify alert for a
+followed artist (0.93) were both archived as Promotions. Under this rule,
+both are costly errors.
+
+**The candidate:** one prompt variant stating both rules, as a new entry in
+`PROMPTS` with its own `prompt_id`. Before scoring it, check the eval
+labels for member presales and followed-artist alerts labelled under the
+old rule. Don't score it on the gate's 50 messages either: they were used
+to set the rule.
+
+- **Process: full.** It changes what gets archived (A13 §4).
+- **Guard first:** score it on the action matrix and the Needs Review rate,
+  never on recall alone. `v4-format` and `v10-itinerary` both failed by
+  pushing mail into Needs Review. Pre-register the guard, and use a fresh
+  holdout; the existing one is spent.
+- **Expected gain:** not measured. Two to three examples in 50 is not a
+  rate. The 0.39 security case was already safe. The two ticket emails were
+  archived. The risk is a security alert or a presale archived with no
+  chance to act on it.
+- **Watch:** the ticket rule's boundary. If the model keeps gig-guide
+  newsletters as `To Action`, the inbox fills up. Count Needs Review and kept
+  `Promotions` separately in the guard.
+
+## HTML entities and CSS in some bodies — seen, not measured
+
+Seen 2026-12-02, reading the 42 messages Phase 4's gate archived. Four
+bodies reached the model as mostly `&zwnj;` / `&#847;` entities or inline
+CSS: Zoom, Arc'teryx, Macpac and Club Lime. One more showed `&rsquo;`. All
+were still classified correctly, from the sender and subject. It is not known
+whether these come from the plain part or from `strip_html`, nor how common
+they are. `scripts/measure_extraction.py` is where to measure it, and it
+needs the full process (A13 §4).
 
 ## Worth re-measuring later
 

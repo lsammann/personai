@@ -1,4 +1,4 @@
-"""Gmail API access: search, count, fetch, and the MIME walk.
+"""Gmail API access: search, count, fetch, labels, and the MIME walk.
 
 Transport only. This module knows the shape of Gmail's payload JSON and
 nothing about what the model should read - choosing between the plain and HTML
@@ -46,11 +46,17 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import errno
+import http.client
 import random
+import socket
+import ssl
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
 
+import httplib2
+from google.auth.exceptions import RefreshError, TransportError
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -98,6 +104,71 @@ RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
 # The reasons that make a 403 a rate limit rather than a permission problem.
 RATE_LIMIT_REASONS = ("ratelimitexceeded", "userratelimitexceeded", "quotaexceeded")
 
+# Failures below the API: the connection failed, not the request. A
+# transient one is retried with the same backoff as a transient HttpError, and
+# what survives is raised as GmailApiError(status=None), which the agent
+# treats as infrastructure (Phase 4 plan, §1 and the Step 2 section).
+#
+# Transient ONLY. Each family below also holds bugs and misconfigurations -
+# httplib2's RedirectLimit, http.client's InvalidURL, an OSError for a missing
+# CA bundle, a certificate a TLS-intercepting proxy substituted. Retrying
+# those seven times and calling them an outage would hide them (step 2,
+# findings 8 and 9). So `_execute` catches the families, asks `_transient`,
+# and re-raises everything else untouched. A predicate rather than a tuple of
+# types, because two of the rules are not about type: an OSError counts by
+# its errno, and a TransportError by what it wraps.
+
+# Where a connection failure can come from. Caught, then judged.
+TRANSPORT_FAMILIES: tuple[type[Exception], ...] = (
+    OSError,
+    httplib2.HttpLib2Error,
+    http.client.HTTPException,
+    TransportError,
+)
+
+# Transient by type. ssl.SSLError is here, but certificate verification is
+# excluded before this is consulted.
+TRANSIENT_TYPES: tuple[type[Exception], ...] = (
+    TimeoutError,                         # incl. socket.timeout; also a stall,
+                                          # after googleapiclient's 60 s timeout
+    ConnectionError,                      # refused, reset, aborted, broken pipe
+    ssl.SSLError,                         # e.g. SSLEOFError: TLS cut mid-stream
+    socket.gaierror,                      # DNS, if it ever arrives unconverted
+    # httplib2 catches the stdlib's DNS failure (socket.gaierror) and
+    # re-raises it as this, so a wifi drop usually arrives as httplib2's
+    # class. The only reason httplib2 is a declared dependency.
+    httplib2.ServerNotFoundError,
+    http.client.IncompleteRead,           # connection cut mid-body
+    http.client.BadStatusLine,            # incl. RemoteDisconnected
+    http.client.ImproperConnectionState,  # a stale kept-alive connection
+)
+
+# Transient by errno. These are PLAIN OSError, not ConnectionError - Python
+# maps no subclass to them - and "network is unreachable" is what connect()
+# raises the moment the wifi drops. A list of types alone misses it.
+UNREACHABLE_ERRNOS: frozenset[int] = frozenset(
+    {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN}
+)
+
+
+def _transient(error: BaseException) -> bool:
+    """Is this a connection failure worth retrying, or a bug to let through?
+
+    Pure, so the rule is tested as a table of errors in both directions.
+    """
+    if isinstance(error, TransportError):
+        # google_auth_httplib2 wraps every HttpLib2Error and HTTPException
+        # raised during a token refresh in TransportError. Judge what it
+        # wraps, or a wrapped RedirectLimit would be retried as an outage.
+        cause = error.args[0] if error.args else None
+        return isinstance(cause, BaseException) and _transient(cause)
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return False  # a substituted certificate is a configuration, not an outage
+    if isinstance(error, TRANSIENT_TYPES):
+        return True
+    return isinstance(error, OSError) and error.errno in UNREACHABLE_ERRNOS
+
+
 # Backoff bounds. EQUAL jitter, not full jitter: full jitter draws from
 # [0, delay), which halves the expected wait, and a measured 300-message sweep
 # exhausted six such attempts (~31s expected) without the quota window
@@ -135,12 +206,18 @@ class GmailApiError(GmailError):
     row; a bare `except Exception` would turn a bug into one too (Phase 3
     plan, Step 7 Q2).
 
-    `status` is the HTTP status, or None if the response carried none.
+    `status` is the HTTP status, or None if there was no usable response:
+    the response carried none, or the connection itself failed
+    (a transient failure, see `_transient`, after retries).
     """
 
     def __init__(self, message: str, status: int | None):
         self.status = status
         super().__init__(message)
+
+
+# Statuses that are one message's fault (§2): the rest are infrastructure.
+MESSAGE_FAULT_STATUSES = frozenset({400, 404})
 
 
 class Forbidden(GmailApiError):
@@ -168,6 +245,11 @@ class MissingLabels(GmailError):
             "Missing labels: " + ", ".join(self.missing)
             + ". Run scripts/setup_labels.py."
         )
+
+
+# `_internal_date`'s answer when Gmail sent none, named so a caller can tell
+# it from a real date (Phase 4 step 3 Q4).
+MISSING_INTERNAL_DATE = dt.datetime.fromtimestamp(0, dt.UTC)
 
 
 @dataclass(frozen=True)
@@ -260,9 +342,26 @@ def _execute(request):
     `rateLimitExceeded`. A caller that has to be restarted repeatedly through
     normal operation is not resumable in any useful sense.
 
-    What survives the retries is raised as `GmailApiError` (`Forbidden` for
-    a 403), never as the raw `HttpError`, so no caller has to import
-    `googleapiclient` to catch it.
+    Three kinds of failure, sorted by the layer that raised them:
+
+      HttpError          Gmail answered with an error. Retried if
+                         `_retryable`; raised as `GmailApiError` (`Forbidden`
+                         for a 403) with the status.
+      TRANSPORT_FAMILIES no usable answer: the connection failed. Retried
+                         only if `_transient`; raised as `GmailApiError` with
+                         `status=None`. A non-transient one propagates
+                         untouched.
+      RefreshError       the token endpoint refused the refresh, after
+                         google-auth's own retries. If it marks the error
+                         retryable (a 5xx, `temporarily_unavailable`), it is an
+                         outage: `GmailApiError(status=None)` at once, with no
+                         second round of retries on top of its own. Otherwise
+                         the refresh token is expired or revoked, which no
+                         retry fixes: `NotAuthenticated` (step 2 Q1).
+
+    Nothing that survives is raised raw, so no caller has to import
+    `googleapiclient`, `httplib2` or `google.auth` to catch it. Anything not
+    listed propagates untouched, because it is a bug.
 
     Backoff is the safety net, not the strategy. A sustained sweep should pace
     itself so the limit is never reached - see `throttle` - because once the
@@ -271,16 +370,43 @@ def _execute(request):
     """
     global retry_count
     for attempt in range(MAX_ATTEMPTS):
+        last = attempt == MAX_ATTEMPTS - 1
         try:
             return request.execute()
         except HttpError as error:
-            if attempt == MAX_ATTEMPTS - 1 or not _retryable(error):
+            if last or not _retryable(error):
                 raise _api_error(error) from error
-            retry_count += 1
-            delay = min(2.0**attempt, BACKOFF_CAP)
-            # Equal jitter: half the delay guaranteed, half randomised.
-            time.sleep(delay / 2 + random.uniform(0, delay / 2))
+        except RefreshError as error:
+            if not error.retryable:
+                raise NotAuthenticated(
+                    "The refresh token was rejected mid-run. Reconnect via "
+                    "/auth/start, then restart."
+                ) from error
+            # google-auth has already retried the refresh; retrying it again
+            # here would multiply the token requests (step 2, finding 7).
+            raise _transport_error(error) from error
+        except TRANSPORT_FAMILIES as error:
+            if not _transient(error):
+                raise
+            if last:
+                raise _transport_error(error) from error
+        retry_count += 1
+        _backoff(attempt)
     raise AssertionError("unreachable: the final attempt either returns or raises")
+
+
+def _backoff(attempt: int) -> None:
+    """Sleep before retry `attempt + 1`: capped doubling, equal jitter."""
+    delay = min(2.0**attempt, BACKOFF_CAP)
+    # Equal jitter: half the delay guaranteed, half randomised.
+    time.sleep(delay / 2 + random.uniform(0, delay / 2))
+
+
+def _transport_error(error: Exception) -> GmailApiError:
+    """The `GmailApiError` a surviving transport failure becomes: no status,
+    and the original type named, since its message alone is often bare
+    ("timed out")."""
+    return GmailApiError(f"{type(error).__name__}: {error}", status=None)
 
 
 def _api_error(error: HttpError) -> GmailApiError:
@@ -340,19 +466,51 @@ def count(svc, query: str) -> int:
 
 
 def fetch_raw(svc, message_id: str) -> dict:
-    """The full `messages.get` response, unparsed.
+    """The full `messages.get` response, unparsed: the network half of
+    `fetch`.
 
-    For measurement scripts that need more of the payload than `Message`
-    carries. Exists so they reach the API through here, with backoff, rather
-    than calling `svc.users()` themselves.
+    The agent calls this and `parse_message` separately, so a network
+    failure can never be mistaken for a message whose content will not parse
+    (Phase 4 plan, A10 and E6). Measurement scripts that need more of the
+    payload than `Message` carries use it too, so they reach the API through
+    here, with backoff, rather than calling `svc.users()` themselves.
     """
     return _execute(
         svc.users().messages().get(userId="me", id=message_id, format="full")
     )
 
 
+def parse_message(response: dict) -> Message:
+    """A `messages.get` response -> `Message`: the MIME walk, decoding and
+    headers. Pure - no network, no service - so the agent can treat an
+    exception raised here as that message's own failure.
+
+    The id is read strictly: a response without one is malformed, and a
+    `Message` whose id was made up is the one a modify would then be sent to
+    (step 2 Q2). Every other field stays tolerant, as it always was.
+    """
+    payload = response.get("payload", {})
+    parts = collect_text_parts(payload)
+    return Message(
+        id=response["id"],
+        thread_id=response.get("threadId", ""),
+        sender=header(payload, "From"),
+        subject=header(payload, "Subject"),
+        internal_date=_internal_date(response),
+        text_plain=parts.get("text/plain", ""),
+        text_html=parts.get("text/html", ""),
+        label_ids=response_labels(response),
+    )
+
+
+def response_labels(response: dict) -> tuple[str, ...]:
+    """The label ids in a `messages.get` or `messages.modify` response."""
+    return tuple(response.get("labelIds", []) or ())
+
+
 def fetch(svc, message_id: str) -> Message:
-    """One message, with both text parts decoded.
+    """One message, with both text parts decoded: `parse_message` over
+    `fetch_raw`.
 
     Transient failures are retried with backoff inside `_execute`; anything
     that survives that propagates. Callers stay resumable regardless - the
@@ -360,19 +518,21 @@ def fetch(svc, message_id: str) -> Message:
     recovery path for a genuine failure, not a substitute for handling a
     rate limit that normal operation trips on its own.
     """
-    payload_response = fetch_raw(svc, message_id)
-    payload = payload_response.get("payload", {})
-    parts = collect_text_parts(payload)
-    return Message(
-        id=payload_response.get("id", message_id),
-        thread_id=payload_response.get("threadId", ""),
-        sender=header(payload, "From"),
-        subject=header(payload, "Subject"),
-        internal_date=_internal_date(payload_response),
-        text_plain=parts.get("text/plain", ""),
-        text_html=parts.get("text/html", ""),
-        label_ids=tuple(payload_response.get("labelIds", []) or ()),
-    )
+    return parse_message(fetch_raw(svc, message_id))
+
+
+def labels_of(svc, message_id: str) -> tuple[str, ...]:
+    """A message's label ids, without its body.
+
+    `messages.get` with `format="minimal"`: the same allowlisted call as
+    `fetch_raw`, so the write guard is unchanged, but nothing is downloaded or
+    parsed. For the callers that need a message's state and not its content:
+    dead-lettering, Needs Review reconciliation and undo (Phase 4 plan, §1).
+    Undo at backfill scale reads about 12,000 of these a night.
+    """
+    return response_labels(_execute(
+        svc.users().messages().get(userId="me", id=message_id, format="minimal")
+    ))
 
 
 def all_labels(svc) -> dict[str, str]:
@@ -432,8 +592,9 @@ def modify_labels(
     label name passed by mistake.
 
     Wrapped in `_execute`: modify SETS labels rather than toggling them, so a
-    retried call that had already succeeded changes nothing. A permission
-    403 is still never retried.
+    retried call that had already succeeded changes nothing - including one
+    retried after the connection dropped before the response arrived. A
+    permission 403 is still never retried.
 
     Returns the post-change labels from Gmail's response, so callers can
     record the state Gmail confirmed rather than the one they asked for.
@@ -453,7 +614,7 @@ def modify_labels(
             body={"addLabelIds": sorted(add), "removeLabelIds": sorted(remove)},
         )
     )
-    return tuple(response.get("labelIds", []) or ())
+    return response_labels(response)
 
 
 def _label_id_set(ids: Collection[str], name: str) -> set[str]:
@@ -586,5 +747,5 @@ def _internal_date(message: dict) -> dt.datetime:
     """
     raw = message.get("internalDate")
     if raw is None:
-        return dt.datetime.fromtimestamp(0, dt.UTC)
+        return MISSING_INTERNAL_DATE
     return dt.datetime.fromtimestamp(int(raw) / 1000, dt.UTC)
