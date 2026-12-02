@@ -5,11 +5,16 @@ Personal Gmail classification agent. Read `DESIGN.md` for what and why,
 plan for how that phase is being built and where the code has deliberately
 diverged from it.
 
-**Current phase: 4 — automation.** `docs/PHASE4_PLAN.md` was signed off on
-2026-11-23 and cut by **A13** on 2026-12-02. Read its **amendment log**
-(A1-A13) and its three decisions tables, the last of which is the external
-review (E1-E13). Its Build order says which step is current. What to know
-before touching anything:
+**Current phase: S0 of `docs/LONGTERM_PLAN.md`, spikes and first Bicep.**
+It has no plan yet: its plan document is written and agreed first (§9). The
+Azure hard rules below bind from here. The step skills expect
+`docs/PHASE<P>_PLAN.md`, so S0's plan settles its file name and how
+`/step-plan` and `/step-build` find it.
+
+**Phase 4 is complete** (gate passed 2026-12-02). `docs/PHASE4_PLAN.md` was
+signed off on 2026-11-23 and cut by **A13** on 2026-12-02. Read its
+**amendment log** (A1-A13), its three decisions tables (the last is the
+external review, E1-E13) and **Gate results**. What to know:
 - **Phase 4 ends at one live batch of 50** (A13, ADR-0015): two
   `run_pass.py --live --limit 25` runs, reviewed by the human. No backfill
   and no poller are built, and the backlog is deferred. Then the first Azure

@@ -954,6 +954,19 @@ marketing urgency device: `Promotions`. Note the near neighbour from the same
 sender - "your trial ends in 3 days and your card will be charged" *is*
 `To Action`, because something of yours expires and money moves.
 
+**Tickets for something you chose to follow are `To Action`** (added
+2026-12-02 by the human, after Phase 4's gate). This covers a presale you
+have access to as a member, such as an AFL Members presale, and a ticket
+alert for one artist, team or event you follow, such as Spotify's "get
+tickets to <artist>". In both, the email is about something you chose, and
+the tickets may sell out. The test is **one act or event you follow or
+belong to**. A newsletter listing many shows stays `Promotions`, even from a
+list you joined: Ticketek's weekly edit, Moshtix, Live Nation or a
+Bandsintown digest. Without that test, every gig guide would stay in the
+inbox. The model is not yet told this rule (`docs/BACKLOG.md`). Ground
+truth labelled before 2026-12-02 used the old rule, so check those labels
+before scoring a prompt against it.
+
 **Boilerplate is not a demand.** Delivery mail is the test case, being both
 high-volume and time-sensitive. "Out for delivery" informs, so `Updates`; "be
 home Tuesday 9-11 or it returns to the depot" is a specific act at a specific

@@ -952,14 +952,36 @@ visible is found archived:
 
 ### Gate results
 
-*None yet.*
+**Passed 2026-12-02 (A13 §1).** Two live runs of 25, newest first:
+
+| Run | Changed | Archived | Needs Review | Failures | Undo window |
+|---|---|---|---|---|---|
+| `20261202T093308-b8a0cb` | 25 | 22 | 2 | 0 | `2026-12-02T09:33:20Z` to `09:34:53Z` |
+| `20261202T093622-aa9797` | 25 | 20 | 4 | 0 | `2026-12-02T09:36:28Z` to `09:37:51Z` |
+
+- **The stop rule did not fire.** The human read all 42 archived messages in
+  Gmail, and none should have stayed visible. Claude read them too, against
+  the Phase 2 labelling rules, and agreed. Model answers: 38 Promotions,
+  3 Receipts, 3 Updates.
+- **Wrong labels that still archive:** an Australia Post "being prepared by
+  the sender" notice was labelled Receipts. By the rules it is Updates.
+  Three Promotions could be Updates. Each stays archived either way.
+- **Closest call:** an AFL member presale notice at 0.86, Promotions under
+  rule 3 as it stood. After the gate, the human added a labelling rule that
+  makes it, and a Spotify ticket alert for a followed artist, `To Action`
+  (`docs/PHASE2_PLAN.md`, 2026-12-02). The gate is judged by the rules in
+  force when it ran, so the result stands. This batch now helped set a rule,
+  so it cannot be used to score the prompt change (lock-box rule).
+- **Sources:** all 50 were `model`. No allowlist or reply-rule hits.
+- **Needs Review:** a new-device sign-in alert at 0.39. That is safe, but the
+  rules say `To Action`; see `docs/BACKLOG.md` → Security alerts.
+- `review_run.py` was not used, so there are no figures from `score`.
 
 ---
 
 ## Build order
 
-**Current step: 9, the gate as A13 §1 sets it:** two live runs of 25 and
-their review. No code. Steps 1 and 2 done 2026-11-24, step 3 2026-11-25,
+**Phase 4 complete 2026-12-02.** The gate passed (A13 §1, Gate results). Steps 1 and 2 done 2026-11-24, step 3 2026-11-25,
 steps 4 and 5 2026-11-29, step 6 2026-11-30. Steps 7 and 8 not built (A13).
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
@@ -1035,7 +1057,8 @@ steps 4 and 5 2026-11-29, step 6 2026-11-30. Steps 7 and 8 not built (A13).
    - Error handling (A7, A10);
    - Needs Review reconciliation (A6);
    - Webapp & control flow.
-9. **Gate,** as A13 §1.
+9. **Gate,** as A13 §1. **Done 2026-12-02:** 50 live, 42 archived, no costly
+   error (Gate results). **Phase 4 is complete.**
 
 Steps 5 and 6 come before any live batch, so the lock and undo at scale
 exist before the gate runs. Per `CLAUDE.md`, each

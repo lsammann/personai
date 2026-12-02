@@ -795,6 +795,56 @@ that was cut is lost. Each needs its own plan before it is built.
 - **`agent.LIVE_LIMIT_CAP`'s comment** says Phase 4 removes the cap. A13
   kept it.
 
+## Security alerts and followed tickets — labelling rules not in the prompt
+
+Found 2026-12-02, reviewing Phase 4's live batch of 50. A new-device sign-in
+alert from a streaming service went to Needs Review at 0.39 confidence. That
+outcome is safe, because it stays in the inbox, but the answer was not
+confident.
+
+The labelling rules already decide it. `docs/PHASE2_PLAN.md` → labelling
+rules treats security notifications as `To Action` as a class: a new-device
+sign-in, a changed password, an added recovery email, 2FA disabled, "was
+this you?". The current prompt (`v9b-bookings`) does not say so. Nothing in
+`app/classifier.py`'s prompts mentions security or sign-ins.
+
+**A second rule, the same gap.** On 2026-12-02 the human added a labelling
+rule: tickets for one act or event you follow or belong to are `To Action`.
+That covers member presales and ticket alerts for followed artists, but
+not multi-show newsletters (`docs/PHASE2_PLAN.md` → labelling rules). In
+Phase 4's gate, an AFL member presale (0.86) and a Spotify alert for a
+followed artist (0.93) were both archived as Promotions. Under this rule,
+both are costly errors.
+
+**The candidate:** one prompt variant stating both rules, as a new entry in
+`PROMPTS` with its own `prompt_id`. Before scoring it, check the eval
+labels for member presales and followed-artist alerts labelled under the
+old rule. Don't score it on the gate's 50 messages either: they were used
+to set the rule.
+
+- **Process: full.** It changes what gets archived (A13 §4).
+- **Guard first:** score it on the action matrix and the Needs Review rate,
+  never on recall alone. `v4-format` and `v10-itinerary` both failed by
+  pushing mail into Needs Review. Pre-register the guard, and use a fresh
+  holdout; the existing one is spent.
+- **Expected gain:** not measured. Two to three examples in 50 is not a
+  rate. The 0.39 security case was already safe. The two ticket emails were
+  archived. The risk is a security alert or a presale archived with no
+  chance to act on it.
+- **Watch:** the ticket rule's boundary. If the model keeps gig-guide
+  newsletters as `To Action`, the inbox fills up. Count Needs Review and kept
+  `Promotions` separately in the guard.
+
+## HTML entities and CSS in some bodies — seen, not measured
+
+Seen 2026-12-02, reading the 42 messages Phase 4's gate archived. Four
+bodies reached the model as mostly `&zwnj;` / `&#847;` entities or inline
+CSS: Zoom, Arc'teryx, Macpac and Club Lime. One more showed `&rsquo;`. All
+were still classified correctly, from the sender and subject. It is not known
+whether these come from the plain part or from `strip_html`, nor how common
+they are. `scripts/measure_extraction.py` is where to measure it, and it
+needs the full process (A13 §4).
+
 ## Worth re-measuring later
 
 - All of it, once the mailbox has moved on — it grows ~18/day.
