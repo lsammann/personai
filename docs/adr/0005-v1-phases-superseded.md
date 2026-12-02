@@ -1,6 +1,6 @@
 # 0005. Phase 4 built locally with queue-shaped seams; Phases 5–6 superseded
 
-**Status:** Accepted (2026-11-20)
+**Status:** Superseded by [0015](0015-phase4-cut-backlog-deferred.md) (2026-12-02)
 **Context:** `docs/LONGTERM_PLAN.md` §4, §9; `docs/PLAN.md` Phases 4–6
 
 ## Context

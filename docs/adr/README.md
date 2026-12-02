@@ -45,8 +45,8 @@ elsewhere (invariants, tests, other docs).
 | [0001](0001-polyglot-split.md) | C# integration layer, Python classifier worker | Accepted 2026-11-20 |
 | [0002](0002-service-bus-basic-tier.md) | Service Bus Basic tier with a single consumer | Accepted 2026-11-20 (fan-out note superseded by 0012) |
 | [0003](0003-swa-free-plan-role-gated-auth.md) | Static Web Apps Free plan, role-gated access | Accepted 2026-11-20 |
-| [0004](0004-backlog-classified-locally.md) | The backlog is classified locally, never in the cloud | Accepted 2026-11-20 |
-| [0005](0005-v1-phases-superseded.md) | Phase 4 local with queue-shaped seams; Phases 5–6 superseded | Accepted 2026-11-20 |
+| [0004](0004-backlog-classified-locally.md) | The backlog is classified locally, never in the cloud | Superseded by 0015 |
+| [0005](0005-v1-phases-superseded.md) | Phase 4 local with queue-shaped seams; Phases 5–6 superseded | Superseded by 0015 |
 | 0006 | Hosted (Foundry) vs self-hosted model | *Pending S0 spikes* |
 | 0007 | Which runtime owns Gmail I/O | *Pending, before S3* |
 | [0008](0008-identity-only-no-keys.md) | Identity only: no connection strings, keys or SAS tokens | Accepted 2026-11-20 |
@@ -56,3 +56,4 @@ elsewhere (invariants, tests, other docs).
 | [0012](0012-event-grid-for-events.md) | Commands on Service Bus, domain events on Event Grid | Accepted 2026-11-20 |
 | [0013](0013-logic-apps-for-notifications.md) | Consumption Logic App for notifications only | Accepted 2026-11-20 |
 | [0014](0014-functions-flex-isolated-net10.md) | Functions on Flex Consumption, isolated worker, .NET 10 | Accepted 2026-11-20 |
+| [0015](0015-phase4-cut-backlog-deferred.md) | Phase 4 ends at one live batch; the backlog is deferred | Accepted 2026-12-02 |

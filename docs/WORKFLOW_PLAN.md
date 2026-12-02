@@ -17,6 +17,10 @@ human decides, the human commits.
 > hook for secrets) agreed 2026-11-25. During build step 1: "No speculative
 > code" allows a later need the plan names (§1), and `Suggest:` gives each
 > option when there is a real choice (§2).
+>
+> **Amended 2026-12-02 by Phase 4 A13 §4:** a step is full or light. What
+> follows describes the full process. A light step has no plan-reviewer
+> and no quality-reviewer. `CLAUDE.md` → How we work says which is which.
 
 ---
 

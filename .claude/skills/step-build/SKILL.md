@@ -51,7 +51,8 @@ A refusal stops and names the command to run. It never runs the other skill.
    per item.
 5. Review. Take the snapshot, then start `code-reviewer` and
    `quality-reviewer` in parallel (both in one message), each with only
-   "Phase P, step N". When both have finished, take the snapshot again:
+   "Phase P, step N". If the section's `**Process:` is light,
+   `code-reviewer` alone. When both have finished, take the snapshot again:
 
    ```
    { git status --porcelain --untracked-files=all; git ls-files -z -m -o --exclude-standard | xargs -0 -r sha256sum 2>&1; } | sha256sum

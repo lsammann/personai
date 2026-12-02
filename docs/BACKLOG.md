@@ -768,6 +768,33 @@ rather than a re-score.
 **Worth doing only with a pre-registered guard**, as every late Phase 2 variant
 was, and against a fresh holdout — the existing one is spent.
 
+## Deferred from Phase 4 by A13 (2026-12-02)
+
+Phase 4 ended at one live batch of 50 (ADR-0015). Recorded here so nothing
+that was cut is lost. Each needs its own plan before it is built.
+
+- **The backlog:** about 20,000 messages, measured 2026-11-24 above. It runs
+  locally whenever it runs. The design is in `docs/PHASE4_PLAN.md` §4 and
+  §6, with its gate (the nights, the tripwire and the undo check).
+- **The poller** (§7), `double_filed` and automatic reconciliation. Until
+  one exists, the human removes `Needs Review` when re-filing.
+- **Failure counting and automatic dead-lettering.** A failed message is
+  retried on the next run. `agent.dead_letter` and
+  `agent.reconcile_needs_review` exist but have no production caller and
+  have never run on real mail. Rehearse before the first live caller.
+- **`fault_of`:** one place deciding whose fault an error is (step 4 code
+  review).
+- **`review_run.py` for runs with several rows per message**, with the
+  `--archived`, `--sample` and `--replied` options (§11).
+- **A test that `run_pass.py` prints every undo window** (step 6 C2).
+- **Startup auth (step 2 C6):** a temporary outage at startup may be
+  reported as "re-consent". For a run by hand, that costs a retry.
+- **`DESIGN.md` amendments** planned for steps 7 and 8 (A3, A6, A7, A9,
+  A10). Until they are made, those `DESIGN.md` sections describe the
+  original design, and the Phase 4 amendment log records the differences.
+- **`agent.LIVE_LIMIT_CAP`'s comment** says Phase 4 removes the cap. A13
+  kept it.
+
 ## Worth re-measuring later
 
 - All of it, once the mailbox has moved on — it grows ~18/day.

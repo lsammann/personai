@@ -17,12 +17,17 @@ end. Where the two disagree, the step section is newer.
 > **Status: SIGNED OFF 2026-11-23.** Planned 2026-11-21. Plan review and the
 > external review's thirteen findings were settled on 2026-11-23 (see the
 > decisions tables). Building starts at step 1.
+>
+> **Cut by A13, signed off 2026-12-02.** Steps 1-6 are built. Steps 7 and 8
+> are not built, and the gate is one live batch of 50 (A13 §1). Where a
+> numbered section below describes something not built, it says so.
 
 ---
 
 ## Amendment log
 
-**A1 — The gate drops the full dry-run backfill.** `docs/PLAN.md` gates
+**A1 — The gate drops the full dry-run backfill.** *Overridden by A13: no
+nights are run, and the gate is one live batch of 50.* `docs/PLAN.md` gates
 Phase 4 on a full dry-run backfill inspected via aggregates, then a full live
 backfill. Decided by the human on 2026-11-21: the classifier has already been
 through the Phase 2 eval, the Phase 3 review of 300 and a live run that was
@@ -49,7 +54,8 @@ strengthened after the external review (E1, E2):
 - **The older-mail batch**, the one place the backlog differs from anything
   measured.
 
-**A2 — The poll loop leaves `agent.py`.** `docs/PLAN.md` puts it in
+**A2 — The poll loop leaves `agent.py`.** *Overridden by A13: neither the
+poll loop nor `app/runner.py` is built.* `docs/PLAN.md` puts it in
 `app/agent.py`. ADR-0005 requires a seam between *finding work* and
 *processing one message*. So `agent.py` keeps only the processing, and the
 code that finds and drives work goes in a new `app/runner.py` (§4).
@@ -185,6 +191,94 @@ than inside it (§1, §3). `except Exception` around the whole of
 per message that classified it, can filter to archived messages, can draw a
 sample of a set size, and can add every archived message in a thread the human
 has replied to. See §11.
+
+**A13 — Phase 4 ends with one live batch of 50, and Azure starts.**
+**Status: SIGNED OFF 2026-12-02.** Where it disagrees with anything above
+or below it, A13 wins. ADR-0015 records it.
+
+*Why.* Decided by the human on 2026-12-02: the goal now is a working system
+migrated to Azure, not a sorted backlog first. Steps 1-6 built what it needs:
+the seam, faults, the lock and undo at scale. The live runs need no new code.
+`run_pass.py --live` already takes up to 25 messages, prints its undo command,
+and `review_run.py` reads any run whose rows are one per message.
+
+*1. Phase 4 is done when:*
+- `run_pass.py --live --limit 25` has run twice: the 50 newest unprocessed
+  messages.
+- The human has reviewed both runs with `review_run.py label <run>`. Every
+  archived message is checked against the Phase 2 labelling rules.
+  `review_run.py score <run>` figures are recorded.
+- The stop rule holds. If a message that should have stayed visible is
+  archived, both runs are undone (`undo_run.py --apply --verify`). The
+  problem is then planned for before S4, the first cloud stage that writes.
+  It does not block S0-S3, which are read-only.
+- Each run's undo command, its counts and any failure are recorded under
+  Gate results.
+
+*2. Not built in v1*, and nothing in steps 1-6 is removed:
+- **Step 7:** `backfill.py`, `runner.drain`, the breaker, `runprint`,
+  `fault_of`, the review options (§11) and the guard map (§9).
+- **Step 8:** the poller, `double_filed` and startup auth (step 2 C6).
+- **The backlog**, about 20,000 messages, stays unprocessed for now. A
+  backfill can still be planned later as its own piece of work, run locally.
+  It is not done in the cloud: the reason ADR-0004 gives, that the cloud
+  would classify with a configuration not measured, still holds.
+- **New mail** goes unsorted until a backfill or S4. The human may run
+  `run_pass.py --live --limit 25` by hand in the meantime. Those runs get no
+  scheduled review.
+- **`dead_letter` and `reconcile_needs_review`** keep no production caller,
+  and have never run on real mail. The stage that first calls either must
+  rehearse it first. Removing `Needs Review` after a re-file is done by hand.
+
+*3. Azure.* S0 gets its own plan. **S3 is the planned finish line:** whether
+to start S4-S6 is decided at S3's gate. The cloud stays read-only until S4.
+S1 adds a queue consumer that calls `classify_and_label`, as A4 settled. No
+poll loop exists to replace.
+
+*4. Process.* Each step section's first line names its process. The human
+agrees it with the section, and if in doubt it is **full**.
+- **Full:** today's process. For any change to Gmail writes or labels, scopes
+  or credentials, undo, the lock or write guard, the log fields undo reads,
+  or **what gets archived** (`decision.py`, `prefilter`, thresholds, the
+  prompt or the model). From S0, also anything that changes Azure identity,
+  roles or secrets, or could delete data.
+- **Light:** everything else. A half-page section (about 40 lines), agreed
+  before any code. No plan-reviewer or quality-reviewer. Tests, ruff and one
+  code-reviewer pass. Its findings are still checked and decided by the human.
+- **Both:** a new edge case is built only if without it mail could be hidden
+  or lost, undo could be unreliable, or a run could be blocked. From S0,
+  security and runaway cost count too. Anything else is one line in
+  `docs/BACKLOG.md`. `CLAUDE.md`'s hard rules always apply, whatever the process.
+
+*Rejected:*
+- **The plan as agreed** (nights, poller, a sorted backlog first): weeks more
+  local code before Azure, which is now the goal.
+- **A smaller step 7 with an uncapped backfill:** still several nights, and
+  the human chose not to run it yet.
+- **No live batch at all:** Phase 3's one live run labelled only 12 messages,
+  and steps 2-6 changed the writer since. 50 is the cheapest real check.
+
+*Would change if:* the batch finds a costly error; or the backlog becomes the
+priority again.
+
+*On sign-off, and not before:*
+- **This plan:** A13's status, the Gate and Gate results, the Build order
+  (steps 7-8 not built, step 9 is §1 above), and notes where A13 overrides
+  §4, §6-§9 and §11, A1 and A2.
+- **`CLAUDE.md`:** the current-phase summary, and the two processes in How
+  we work. The current phase becomes the first Azure stage once Phase 4 is
+  done.
+- **`docs/WORKFLOW_PLAN.md` and the `step-plan` and `step-build` skills:**
+  the two processes.
+- **A new ADR superseding 0004 and 0005:** the backlog is deferred and still
+  local, Phase 4 is cut, and the seam and the Phase 5-6 decisions are kept.
+  The old ADRs change only their status lines, and the ADR index follows.
+- **`docs/PLAN.md`:** Phase 4's note.
+- **`docs/LONGTERM_PLAN.md`:** the precondition (Phase 4 done, per A13; the
+  backlog deferred), S1's wording, the §8 backlog note, the decision at S3's
+  gate, and the rehearsal rule.
+- **`docs/BACKLOG.md`:** the backlog, startup auth and the cut step 7 and 8
+  items, so none is lost.
 
 ---
 
@@ -483,6 +577,8 @@ sweep survives as a timer Function, to catch re-files made in Gmail itself.
 
 ## 4. `app/runner.py`: finding and driving work
 
+> **Not built in v1 (A13).** Kept as the design, should a later plan want it.
+
 ```python
 class Systematic(Exception): ...   # the breaker tripped (§2)
 
@@ -589,6 +685,8 @@ def exclusive(holder: str) -> Iterator[None]
 
 ## 6. `scripts/backfill.py`
 
+> **Not built in v1 (A13).** Kept as the design, should a later plan want it.
+
 ```
 backfill.py [--live] [--limit N] [--query TERMS]
 ```
@@ -620,6 +718,8 @@ backfill.py [--live] [--limit N] [--query TERMS]
   not code.
 
 ## 7. `scripts/poll.py`
+
+> **Not built in v1 (A13).** Kept as the design, should a later plan want it.
 
 ```
 poll.py [--live]
@@ -667,6 +767,9 @@ every row written before it, which is the argument `logbook` already makes for
 `run_id`.
 
 ## 9. The write guard
+
+> **Not built in v1 (A13).** The guard as it stands after step 6 is final for
+> v1. No new writer entry point has a caller.
 
 - `ALLOWED_API_CALLS`: unchanged. `labels_of` uses `messages.get`.
 - `MODIFY_LABELS_CALLERS`: unchanged. Only `agent.py` writes from `app/`, and
@@ -731,6 +834,9 @@ deleted, with the number recorded (step 6 R6). It is read-only.
 
 ## 11. `scripts/review_run.py` for Phase 4 runs (A12, E1, E8)
 
+> **Not built in v1 (A13).** `review_run.py` as built in Phase 3 reviews the
+> gate's runs, each with one row per message.
+
 - **`review.run_rows` keeps one row per message:** the newest row whose
   source is `model`, `prefilter` or `reply` and that has no error. Failure,
   `dead_letter` and `correction` rows are not classifications, so they are not
@@ -750,6 +856,9 @@ deleted, with the number recorded (step 6 R6). It is read-only.
 ---
 
 ## Becomes in Azure — summary
+
+> After A13, `runner`, `poll.py`, `backfill.py` and `runprint` were never built.
+> Their rows record the design. The rest is built.
 
 | Phase 4 component | Azure | Survives? |
 |---|---|---|
@@ -771,6 +880,10 @@ deleted, with the number recorded (step 6 R6). It is read-only.
 ---
 
 ## Gate
+
+> **Replaced by A13 §1 (2026-12-02):** two live runs of 25, reviewed by the
+> human, under the stop rule below. Its steps 1-6 are the gate as agreed, kept
+> as the record. They are not run.
 
 **Guards written 2026-11-21 and revised 2026-11-23, before any batch runs.**
 Nothing is tuned against any batch or night (the lock-box rule from Phase 2
@@ -845,8 +958,9 @@ visible is found archived:
 
 ## Build order
 
-**Current step: 7, the backfill.** Steps 1 and 2 done 2026-11-24, step 3
-2026-11-25, steps 4 and 5 2026-11-29, step 6 2026-11-30.
+**Current step: 9, the gate as A13 §1 sets it:** two live runs of 25 and
+their review. No code. Steps 1 and 2 done 2026-11-24, step 3 2026-11-25,
+steps 4 and 5 2026-11-29, step 6 2026-11-30. Steps 7 and 8 not built (A13).
 
 1. **Re-measure the backlog.** A read-only count of `agent.queue_query()` in
    total and by received year, through `gmail_client.count`, run as a one-off
@@ -899,7 +1013,7 @@ visible is found archived:
      every per-message call paced, only a 400 or 404 on the planning read
      goes on, and `INBOX` is never restored to mail in Trash or Spam.
      Rehearsed on real mail, M7 included.
-7. **The backfill (§4, §6, §9, §11):**
+7. **Not built (A13).** The backfill (§4, §6, §9, §11):
    - `runner.drain`, the counting and the breaker;
    - `app/runprint.py`, moved from `run_pass.py`, with a test that it prints
      every undo window, newest first (step 6 C2);
@@ -913,7 +1027,7 @@ visible is found archived:
      test.
 
    `DESIGN.md` → Backfill and Concurrency amended.
-8. **The poller (§4, §7):** `runner.poll`, `runner.double_filed` and
+8. **Not built (A13).** The poller (§4, §7): `runner.poll`, `runner.double_filed` and
    `scripts/poll.py`. Also startup auth, deferred from step 2 (C6): a
    retryable `RefreshError` or a `TransportError` in `auth.load_credentials`,
    and what the dashboard shows while it lasts. `DESIGN.md` amended:
@@ -921,10 +1035,10 @@ visible is found archived:
    - Error handling (A7, A10);
    - Needs Review reconciliation (A6);
    - Webapp & control flow.
-9. **Gate.**
+9. **Gate,** as A13 §1.
 
-Steps 5-7 come before any live batch, so the lock, undo at scale and the
-review tool all exist before the first uncapped night. Per `CLAUDE.md`, each
+Steps 5 and 6 come before any live batch, so the lock and undo at scale
+exist before the gate runs. Per `CLAUDE.md`, each
 step is planned in its own section before it is written, and nothing is
 committed by Claude.
 

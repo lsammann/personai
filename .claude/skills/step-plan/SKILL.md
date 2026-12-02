@@ -42,14 +42,18 @@ A refusal stops and names the command to run. It never runs the other skill.
    run it as a script in the scratchpad, through app code, printing counts
    only. Never Read or `cat` anything under `data/`.
 3. Write `## Step N implementation` into the plan with
-   `**Status: DRAFT <date>.**`, in the newest finished section's layout,
+   `**Status: DRAFT <date>.**`, and next, `**Process: full|light**`, chosen
+   by CLAUDE.md → How we work, full if in doubt. A light section is about
+   40 lines. Use the newest finished section's layout,
    following CLAUDE.md → Plan style, including its size budget. Add:
    - **What reading the code turned up** names what is reused.
    - **Guards to break:** each rule the step adds that a test must catch,
      and how to break it (widen a tuple, drop a check, invert a condition).
    - Each **design question**: the recommendation, the rejected options,
      and **Would change if:** - the fact or measurement that would flip it.
-4. Review. Take the snapshot, start `plan-reviewer` with only
+4. Light process: skip 4-6, and present the section and its design
+   questions instead of findings. Full process: review. Take the snapshot,
+   start `plan-reviewer` with only
    "Phase P, step N", and when it finishes take the snapshot again:
 
    ```

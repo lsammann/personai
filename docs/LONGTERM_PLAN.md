@@ -272,8 +272,8 @@ Each is an ADR; the summaries are here so this document reads standalone.
 | [0001](adr/0001-polyglot-split.md) | C# integration layer, Python classifier worker, typed message contract between them |
 | [0002](adr/0002-service-bus-basic-tier.md) | Service Bus Basic: queues only, no duplicate detection, so one consumer + `Agent/Processed` |
 | [0003](adr/0003-swa-free-plan-role-gated-auth.md) | Static Web Apps Free; access gated by an invited role, not a tenant-restricted provider |
-| [0004](adr/0004-backlog-classified-locally.md) | The 18,668-message backlog is classified locally on the measured config; the cloud only ever handles new mail |
-| [0005](adr/0005-v1-phases-superseded.md) | Phase 4 built locally with queue-shaped seams; Phases 5 and 6 superseded by the Azure stages |
+| [0004](adr/0004-backlog-classified-locally.md) | *Superseded by 0015.* The backlog is classified locally on the measured config; the cloud only ever handles new mail |
+| [0005](adr/0005-v1-phases-superseded.md) | *Superseded by 0015.* Phase 4 built locally with queue-shaped seams; Phases 5 and 6 superseded by the Azure stages |
 | 0006 | *Pending S0:* hosted (Foundry) vs self-hosted model |
 | 0007 | *Pending, before S3:* which runtime owns Gmail I/O |
 | [0008](adr/0008-identity-only-no-keys.md) | Managed identity and scoped RBAC between all Azure resources; local auth disabled everywhere |
@@ -283,6 +283,7 @@ Each is an ADR; the summaries are here so this document reads standalone.
 | [0012](adr/0012-event-grid-for-events.md) | Commands on Service Bus, domain events on Event Grid |
 | [0013](adr/0013-logic-apps-for-notifications.md) | A Consumption Logic App for notifications only; Functions hold the logic |
 | [0014](adr/0014-functions-flex-isolated-net10.md) | Functions on Flex Consumption, isolated worker model, .NET 10 |
+| [0015](adr/0015-phase4-cut-backlog-deferred.md) | Phase 4 ends at one live batch; the backlog is deferred and stays local; S3 is the planned finish line |
 
 **Budget ceiling: a few dollars a month in steady state.** That rules out
 every SKU with a fixed monthly fee unless it is created for a session and
@@ -418,7 +419,8 @@ speed, it would be ~194k vCPU-s and ~390k GiB-s: just over one month's free
 grant, so a dollar or two, or free if split across two calendar months. On
 Foundry it is ~19M tokens, a few dollars on a small model. None of these is
 expensive. The local run wins because it is the configuration that was
-measured, and the v1 Phase 4 gate already includes it.
+measured. *Deferred 2026-12-02 (ADR-0015):* v1 does not run it. It stays
+local whenever it runs.
 
 ---
 
@@ -428,8 +430,12 @@ Named S0–S6 so they can't be confused with v1's Phases 0–6. Each gets a plan
 document and a gate before it starts, following the same template as the v1
 phase plans. Sizes are relative, not promises.
 
-**Precondition: v1 Phase 4 is complete.** Built locally per ADR-0005, with
-the backlog classified (ADR-0004). The cloud never sees the backlog.
+**Precondition: v1 Phase 4 is complete**, as cut by its A13 (ADR-0015): one
+reviewed live batch of 50. The backlog is deferred, and it is never processed
+in the cloud.
+
+**S3 is the planned finish line** (ADR-0015). Whether to start S4-S6 is
+decided at S3's gate.
 
 ### S0 — Spikes, and first Bicep
 Answer §7 questions 1–3, 10 and 12. Throwaway resources, **each one declared
@@ -442,8 +448,9 @@ questions are answered.
 ### S1 — Containerise, locally
 The dev container. A Dockerfile for the worker. Docker Compose with Ollama,
 the Service Bus emulator and Azurite (check the emulator's current support
-status first). The Phase 4 loop is replaced by a queue consumer calling the
-same `process_one(message_id)`. OpenTelemetry instrumentation added, so
+status first). A queue consumer is added, calling
+`agent.classify_and_label`, the seam Phase 4 settled on (its A4). v1 built no
+poll loop. OpenTelemetry instrumentation added, so
 traces exist before there's anywhere to send them. CI builds the image and
 runs `pytest` inside it.
 **Gate:** a fresh clone opened in the dev container runs the full local
@@ -491,6 +498,9 @@ rehearsed against real mail from the cloud log before the first live run.
 worker, and peek-lock locks one message, not the mailbox, so this stage must
 decide how a laptop `undo_run.py --apply` stops the worker re-classifying what
 it reverts (e.g. pause the consumer first).
+**Rehearsal (ADR-0015):** `agent.dead_letter` and
+`agent.reconcile_needs_review` have never run on real mail. Whichever this
+stage, or S5, first calls live is rehearsed on real mail first.
 **Gate:** mirrors the Phase 3 gate. A live run, a review, and an undo of
 that run that restores the mailbox exactly.
 

@@ -6,12 +6,14 @@ plan for how that phase is being built and where the code has deliberately
 diverged from it.
 
 **Current phase: 4 — automation.** `docs/PHASE4_PLAN.md` was signed off on
-2026-11-23. Read its **amendment log** (A1-A12) and its three decisions
-tables, the last of which is the external review (E1-E13). Its Build order
-says which step is current. Two departures from `docs/PLAN.md` to know before
-touching anything:
-- **The gate has no full dry-run backfill.** It runs live batches with a
-  stop rule, then the uncapped backfill with a review between nights.
+2026-11-23 and cut by **A13** on 2026-12-02. Read its **amendment log**
+(A1-A13) and its three decisions tables, the last of which is the external
+review (E1-E13). Its Build order says which step is current. What to know
+before touching anything:
+- **Phase 4 ends at one live batch of 50** (A13, ADR-0015): two
+  `run_pass.py --live --limit 25` runs, reviewed by the human. No backfill
+  and no poller are built, and the backlog is deferred. Then the first Azure
+  stage, S0, starts with its own plan.
 - **The seam is `agent.classify_and_label` itself.** There is no
   `process_one` wrapper and no `RunContext`.
 
@@ -23,8 +25,9 @@ on action accuracy and proceeded under amendment A6. Phase 2 is complete
 onto Azure (Functions, Service Bus, Container Apps, Foundry, Static Web Apps)
 in support of a move into integration architecture. It authorises nothing to
 be built; each stage gets its own plan. Decisions it rests on are ADRs in
-`docs/adr/`. Its one effect on v1: Phase 4 separates finding work from
-processing one message (ADR-0005), and Phases 5-6 are superseded.
+`docs/adr/`. Its effect on v1: Phase 4 separates finding work from
+processing one message, Phases 5-6 are superseded, and Phase 4 is cut
+(ADR-0015, superseding 0004 and 0005).
 
 **`docs/PHASE3_PLAN.md` is now the record of how the writer was built.** Read
 its **amendment log** (A1-A6), both decisions tables, and **Gate results**.
@@ -64,6 +67,20 @@ worth nothing here.
   while writing code.
 - **Steps run through `/step-plan` and `/step-build`.** Reviews come from
   the agents in `.claude/agents/`, whose briefs are reviewed like code.
+- **Two processes (Phase 4 A13 §4).** A step section's first line names its
+  process, which the human agrees with the section. If in doubt, it is full.
+  - **Full**, the process above, for any change to Gmail writes or labels,
+    scopes or credentials, undo, the lock or write guard, the log fields
+    undo reads, or what gets archived (`decision.py`, `prefilter`,
+    thresholds, the prompt or the model). From S0, also anything that
+    changes Azure identity, roles or secrets, or could delete data.
+  - **Light** for everything else: a section of about 40 lines, agreed
+    before any code. No plan-reviewer or quality-reviewer. Tests, ruff and
+    one code-reviewer pass, whose findings the human still decides.
+  - **Both:** a new edge case is built only if without it mail could be
+    hidden or lost, undo could be unreliable, or a run could be blocked.
+    From S0, security and runaway cost count too. Anything else is one line
+    in `docs/BACKLOG.md`. The hard rules always apply.
 - **Justify every third-party library.** State specifically what the standard
   library cannot do, or does badly enough to matter. "It's conventional" is
   not a reason. This applies to dependencies already present as much as to

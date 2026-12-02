@@ -493,6 +493,9 @@ is a plan, not a safety net.
 >   rule, then uncapped nights with a review between them. The gate below is
 >   the original intent; the plan's Gate section is what runs.
 > - **The poll loop lives in `app/runner.py`**, not `app/agent.py`.
+> - **Cut 2026-12-02 (A13, ADR-0015):** the backfill and the poller are not
+>   built, and the backlog is deferred. The gate is one live batch of 50,
+>   reviewed by the human. The README Phase 6 planned is not owed by v1.
 >
 > The build list and gate below are kept as the original intent.
 

@@ -1,6 +1,6 @@
 # 0004. The backlog is classified locally, never in the cloud
 
-**Status:** Accepted (2026-11-20)
+**Status:** Superseded by [0015](0015-phase4-cut-backlog-deferred.md) (2026-12-02)
 **Context:** `docs/LONGTERM_PLAN.md` §8; `docs/BACKLOG.md`
 
 ## Context
